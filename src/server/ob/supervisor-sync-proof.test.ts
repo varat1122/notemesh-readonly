@@ -25,6 +25,7 @@ const M = ${JSON.stringify(MARKER)};
 const err = (s) => process.stderr.write(s + "\\n"), out = (s) => process.stdout.write(s + "\\n");
 const noise = () => { for (let i = 0; i < ${MAX_LOG_LINES + 100}; i++) out("noise " + i); };
 const mode = process.env.FAKE_PROOF;
+process.once("SIGTERM", () => process.exit(0));
 if (mode === "verified") { err(M); noise(); }
 if (mode === "warned") { err("(node:42) ExperimentalWarning: SQLite is an experimental feature"); err("(Use \`node --trace-warnings ...\` to show where the warning was created)"); err(M); noise(); }
 if (mode === "split") { process.stderr.write(M.slice(0, 9)); setTimeout(() => { err(M.slice(9)); noise(); }, 50); }
