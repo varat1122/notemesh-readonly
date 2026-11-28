@@ -50,10 +50,79 @@ function authSecret(): string {
 // handful — but bounded so anonymous registration can't grow the DB forever.
 export const MAX_OAUTH_CLIENTS = 50;
 
+const LEGACY_CREDENTIAL_ISSUER = "local:credential";
+
+// Better Auth 1.7.2 stored issuer in SQLite. Keep the column and index in
+// place so the previous build can still read credentials created here.
+function legacyAccountOptions(database: ReturnType<typeof db>) {
+  const issuer = database.prepare(`
+    SELECT name, type, "notnull", dflt_value, hidden
+    FROM pragma_table_xinfo('account') WHERE name = 'issuer' COLLATE NOCASE
+  `).get() as { name: string; type: string; notnull: number; dflt_value: string | null; hidden: number } | undefined;
+  if (!issuer) return undefined;
+
+  const hold = (reason: string): never => {
+    throw new Error(`Legacy Better Auth account.issuer is incompatible: ${reason}`);
+  };
+  // A fresh 1.7.2 table has no default. The old app's upgrade from 1.6
+  // added this same column with a static credential default.
+  if (issuer.name !== "issuer" || issuer.type.toUpperCase() !== "TEXT"
+    || issuer.notnull !== 1 || issuer.hidden !== 0
+    || (issuer.dflt_value !== null && issuer.dflt_value !== "'local:credential'")) {
+    hold("unexpected issuer column definition");
+  }
+
+  const index = database.prepare(`
+    SELECT 1 FROM pragma_index_list('account')
+    WHERE name = 'account_issuer_accountId_uidx' AND "unique" = 1 AND partial = 0 AND origin = 'c'
+  `).get();
+  const keys = database.prepare(`
+    SELECT name, coll, "desc" FROM pragma_index_xinfo('account_issuer_accountId_uidx')
+    WHERE "key" = 1 ORDER BY seqno
+  `).all() as { name: string | null; coll: string; desc: number }[];
+  if (!index || keys.length !== 2 || keys[0].name !== "issuer" || keys[1].name !== "accountId"
+    || keys.some(key => key.coll !== "BINARY" || key.desc !== 0)) {
+    hold("unexpected issuer/accountId index");
+  }
+  if (database.prepare(`
+    SELECT 1 FROM sqlite_schema
+    WHERE (type = 'trigger' AND tbl_name = 'account')
+       OR (type IN ('trigger', 'view') AND sql LIKE '%account%' AND sql LIKE '%issuer%')
+    LIMIT 1
+  `).get()) hold("unsupported account trigger or issuer view");
+
+  if (database.prepare("SELECT 1 FROM account WHERE providerId IS NOT 'credential' LIMIT 1").get()) {
+    hold("non-credential accounts are present");
+  }
+  if (database.prepare(`
+    SELECT 1 FROM account GROUP BY providerId, accountId HAVING COUNT(*) > 1 LIMIT 1
+  `).get()) hold("duplicate provider/account IDs");
+  // This is the credential identity that the previous build required at sign-in.
+  if (database.prepare(`
+    SELECT 1 FROM account WHERE issuer IS NOT ? OR userId IS NULL OR accountId IS NOT userId LIMIT 1
+  `).get(LEGACY_CREDENTIAL_ISSUER)) hold("unexpected credential issuer or account ID");
+
+  return {
+    additionalFields: {
+      legacyIssuer: {
+        type: "string" as const,
+        fieldName: "issuer",
+        required: true,
+        input: false,
+        returned: false,
+        defaultValue: () => LEGACY_CREDENTIAL_ISSUER,
+        transform: { input: () => LEGACY_CREDENTIAL_ISSUER },
+      },
+    },
+  };
+}
+
+const authDatabase = db();
 export const auth = betterAuth({
   baseURL: env.baseUrl,
   secret: authSecret(),
-  database: db(),
+  database: authDatabase,
+  account: legacyAccountOptions(authDatabase),
   // Filters one warning Better Auth emits about its own SQLite migration
   // output on every boot — see auth-logger.ts. Everything else passes through.
   logger: { log: authLog },
@@ -255,24 +324,8 @@ export const auth = betterAuth({
 
 let migrated = false;
 
-// Better Auth >=1.7.3 removed account.issuer. Do not silently alter a live
-// legacy authentication table during the dependency security upgrade.
-function assertLegacyAccountSchemaCleared(): void {
-  const d = db();
-  const hasAccount = d.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'account'").get();
-  if (!hasAccount) return;
-  const columns = d.prepare("PRAGMA table_info(account)").all() as { name: string }[];
-  if (columns.some(c => c.name === "issuer")) {
-    throw new Error(
-      "Legacy Better Auth account.issuer detected; deployment held. " +
-      "A verified encrypted off-volume backup, isolated restore and separately reviewed production schema cleanup are required before this build can serve authentication.",
-    );
-  }
-}
-
 export async function runAuthMigrations() {
   if (migrated) return;
-  assertLegacyAccountSchemaCleared();
   const { runMigrations } = await getMigrations(auth.options);
   await runMigrations();
   // The guard on the user table can only be created once Better Auth has

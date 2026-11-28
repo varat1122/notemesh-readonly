@@ -60,7 +60,6 @@ const columns = async () => {
 describe("PR #135 account.issuer cleanup procedure", () => {
   it("reports without changing anything, then cleans so 1.7.7 boots and the admin signs in", async () => {
     const file = await legacyInstance();
-    // That 1.7.7 refuses this shape at boot is pinned in auth-upgrade.test.ts.
 
     const check = cleanupAccountIssuer(file);
     expect(check).toMatchObject({ state: "needs_cleanup", applied: false, refusals: [], providers: [{ provider: "credential", n: 1 }] });
