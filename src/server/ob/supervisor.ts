@@ -42,6 +42,17 @@ export function looksLikeAuthFailure(line: string): boolean {
 }
 // Activity counts as "in progress" if an event landed this recently.
 const ACTIVE_WINDOW_MS = 5_000;
+const EDIT_PAUSE_MS = 10_000;
+const HAS_PROCESS_GROUPS = process.platform !== "win32";
+
+function processGroupExited(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
 
 // scripts/ob-readonly.mjs prints this on stderr after it has verified the
 // bidirectional mode and before it spawns ob. Everything ob prints, synced
@@ -126,6 +137,9 @@ export class SyncSupervisor implements SyncBackend {
   restartCount = 0;
   activity: SyncActivity = { downloaded: 0, uploaded: 0, deleted: 0, startedAt: null, lastEventAt: null };
   private child: ResultPromise | null = null;
+  private groupedChild: ResultPromise | null = null;
+  private unsettledGroup: number | undefined;
+  private launchId = 0;
   private logs: LogLine[] = [];
   private backoffMs = 2_000;
   private stopping = false;
@@ -177,8 +191,22 @@ export class SyncSupervisor implements SyncBackend {
     appendLogLine(this.logs, t, level);
   }
 
+  private syncGroupStillLive(): boolean {
+    if (this.unsettledGroup === undefined) return false;
+    if (!processGroupExited(this.unsettledGroup)) return true;
+    this.unsettledGroup = undefined;
+    return false;
+  }
+
+  private clearRestartTimer() {
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = null;
+  }
+
   start() {
-    if (this.editPaused || this.child || this.state === "running") return;
+    if (this.editPaused || this.manualSyncActive || this.child || this.state === "running" || this.syncGroupStillLive()) return;
+    this.clearRestartTimer();
+    const launchId = this.launchId = (this.launchId ?? 0) + 1;
     this.stopping = false;
     this.state = "running";
     this.startedAt = Date.now();
@@ -197,8 +225,13 @@ export class SyncSupervisor implements SyncBackend {
       stdin: "ignore",
       reject: false,
       buffer: false,
+      // The wrapper and its ob child inherit this group. A signal-0 group
+      // probe covers descendants that can outlive the wrapper and its pipes.
+      detached: HAS_PROCESS_GROUPS,
+      forceKillAfterDelay: false,
     });
     this.child = child;
+    this.groupedChild = HAS_PROCESS_GROUPS ? child : null;
 
     // Distinguish a live daemon from an exited process whose stdio/cleanup
     // still holds execa's result promise. These are server-side diagnostics,
@@ -226,19 +259,30 @@ export class SyncSupervisor implements SyncBackend {
       this.log(d.toString());
     });
 
-    void child.then(async (result) => {
+    const onSettled = async (exitCode: number | undefined) => {
+      if (this.child !== child) return;
       this.child = null;
-      if (this.stopping) {
+      this.verifiedChild = null;
+      this.groupedChild = null;
+      if (HAS_PROCESS_GROUPS && child.pid !== undefined && !processGroupExited(child.pid)) {
+        this.unsettledGroup = child.pid;
+        this.state = "stopped";
+        this.note("[supervisor] Sync process group is still present; Sync and Safe Edit are blocked", "error");
+        return;
+      }
+      if (this.stopping || this.editPaused) {
         this.state = "stopped";
         this.log(`[supervisor] stopped`);
         return;
       }
+      const stillCurrent = () => this.launchId === launchId && !this.stopping;
       // Decide "needs re-auth" from an actual auth-requiring ob command, not by
       // scraping the sync log — an attacker who controls a synced filename
       // (e.g. a file named "session expired.md") could otherwise force this
       // latch and deny sync. (ob exit codes are unreliable — it returns 0 even
       // when logged out — so obIsAuthenticated inspects command output.)
       const authed = await obIsAuthenticated().catch(() => true);
+      if (!stillCurrent()) return;
       if (!authed) {
         this.state = "needs-reauth";
         this.log(
@@ -255,6 +299,7 @@ export class SyncSupervisor implements SyncBackend {
       // was needed. Checked by running sync-status rather than reading the
       // daemon's output, for the same reason as the authentication check.
       const configured = await obSyncConfigured().catch(() => true);
+      if (!stillCurrent()) return;
       if (!configured) {
         this.state = "needs-setup";
         this.log(
@@ -266,14 +311,16 @@ export class SyncSupervisor implements SyncBackend {
       this.state = "backoff";
       this.restartCount += 1;
       this.log(
-        `[supervisor] sync exited (code ${result.exitCode}); restarting in ${Math.round(this.backoffMs / 1000)}s`,
+        `[supervisor] sync exited (code ${exitCode}); restarting in ${Math.round(this.backoffMs / 1000)}s`,
         "warn",
       );
       this.restartTimer = setTimeout(() => {
+        this.restartTimer = null;
         this.backoffMs = Math.min(this.backoffMs * 2, 300_000);
         this.start();
       }, this.backoffMs);
-    });
+    };
+    void child.then(result => onSettled(result.exitCode), () => onSettled(undefined));
   }
 
   /**
@@ -291,7 +338,8 @@ export class SyncSupervisor implements SyncBackend {
    * needs-reauth, and one decision site is easier to keep correct than two.
    */
   private async probeAuthAfterSuspiciousLine(): Promise<void> {
-    if (this.stopping || this.authProbing || this.state !== "running") return;
+    const child = this.child;
+    if (!child || this.stopping || this.editPaused || this.authProbing || this.state !== "running") return;
     const now = Date.now();
     if (now - this.authProbeAt < AUTH_PROBE_INTERVAL_MS) return;
     this.authProbeAt = now;
@@ -300,12 +348,13 @@ export class SyncSupervisor implements SyncBackend {
       // Unreachable Obsidian looks the same as bad credentials from here, so on
       // an error assume authenticated and let the next failure ask again.
       const authed = await obIsAuthenticated().catch(() => true);
-      if (authed || this.stopping || !this.child) return;
+      if (authed || this.stopping || this.editPaused || this.child !== child) return;
       this.note(
         "[supervisor] the sync daemon cannot authenticate — stopping it to re-authenticate",
         "error",
       );
-      this.child.kill("SIGTERM");
+      this.verifiedChild = null;
+      child.kill("SIGTERM");
     } finally {
       this.authProbing = false;
     }
@@ -314,55 +363,67 @@ export class SyncSupervisor implements SyncBackend {
   stop() {
     this.stopping = true;
     this.verifiedChild = null;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
+    this.clearRestartTimer();
     if (this.child) {
-      this.child.kill("SIGTERM");
+      if (!this.child.nodeChildProcess.killed) this.child.kill("SIGTERM");
     } else {
       this.state = "stopped";
     }
   }
 
-  private hasChild(): boolean { return this.child !== null; }
-
   /** The running daemon is the same child that proved bidirectional mode. */
   bidirectionalVerified(): boolean {
-    return this.verifiedChild !== null && this.verifiedChild === this.child
-      && this.state === "running" && !this.stopping && !this.editPaused;
+    const child = this.child;
+    return child !== null && this.verifiedChild === child && this.state === "running"
+      && !this.stopping && !this.editPaused && !child.nodeChildProcess.killed
+      && child.nodeChildProcess.exitCode === null && child.nodeChildProcess.signalCode === null;
   }
 
   /** Await daemon exit before a guarded atomic edit; no polling or forced kill. */
   async withPausedForEdit<T>(run: () => T): Promise<T> {
-    if (this.editPaused || this.manualSyncActive || !this.child || this.state !== "running") throw Error("Sync cannot be paused safely now");
-    this.editPaused = true;
     const child = this.child;
-    const pauseStartedAt = Date.now();
-    const pauseRequested=`[supervisor] safe-edit pause requested pid=${child.pid ?? "unknown"}`;
+    if (!child || child !== this.groupedChild || child.pid === undefined || this.manualSyncActive || !this.bidirectionalVerified()) {
+      throw Error("Sync cannot be paused safely now");
+    }
+    this.editPaused = true;
+    this.verifiedChild = null;
+    const pauseStartedAt = performance.now();
+    const elapsed = () => Math.round(performance.now() - pauseStartedAt);
+    const pauseRequested = `[supervisor] safe-edit pause requested pid=${child.pid}`;
     this.note(pauseRequested);
     console.info(pauseRequested);
-    this.stop();
+    // ob-readonly exits 0 only after its own ob child has exited 0. Require
+    // that outcome and the empty process group checked by onSettled above.
+    const settled = child.then(result => !result.failed && child.nodeChildProcess.exitCode === 0
+      && this.child === null && this.state === "stopped" && this.unsettledGroup === undefined, () => false);
+    const resume = (clean: boolean) => {
+      this.editPaused = false;
+      if (clean && !this.stopping) this.start();
+    };
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    let clean = false;
     try {
-      await Promise.race([child, new Promise<never>((_, reject) => {
+      child.kill("SIGTERM");
+      clean = await Promise.race([settled, new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          const diagnostic=`[supervisor] safe-edit pause timeout elapsedMs=${Date.now()-pauseStartedAt} pid=${child.pid ?? "unknown"} exitCode=${child.nodeChildProcess?.exitCode ?? "null"} signalCode=${child.nodeChildProcess?.signalCode ?? "null"} childTracked=${this.hasChild()} state=${this.state}`;
-          this.note(diagnostic,"error");
+          timedOut = true;
+          const diagnostic = `[supervisor] safe-edit pause timeout elapsedMs=${elapsed()} pid=${child.pid} exitCode=${child.nodeChildProcess.exitCode ?? "null"} signalCode=${child.nodeChildProcess.signalCode ?? "null"} childTracked=${this.child === child} state=${this.state}`;
+          this.note(diagnostic, "error");
           console.error(diagnostic);
           reject(Error("Sync did not stop; no edit applied"));
-        }, 10000);
+        }, EDIT_PAUSE_MS);
       })]);
-      if (this.hasChild() || this.status().state !== "stopped") throw Error("Sync exit was not confirmed");
-      const confirmed=`[supervisor] safe-edit pause confirmed elapsedMs=${Date.now()-pauseStartedAt}`;
+      if (performance.now() - pauseStartedAt >= EDIT_PAUSE_MS) throw Error("Sync did not stop; no edit applied");
+      if (!clean || this.stopping) throw Error("Sync exit was not confirmed; no edit applied");
+      const confirmed = `[supervisor] safe-edit pause confirmed elapsedMs=${elapsed()}`;
       this.note(confirmed);
       console.info(confirmed);
-      return run();
+      return await run();
     } finally {
       if (timer) clearTimeout(timer);
-      this.editPaused = false;
-      if (this.hasChild()) void child.then(() => this.start());
-      else this.start();
+      if (timedOut) void settled.then(resume);
+      else resume(clean);
     }
   }
 
@@ -379,6 +440,8 @@ export class SyncSupervisor implements SyncBackend {
   // One-shot sync, reported into the same log the operator is watching rather
   // than back through the button that triggered it.
   async syncNow(): Promise<{ ok: boolean; output: string }> {
+    if (this.editPaused || this.manualSyncActive) return { ok: false, output: "Safe Edit or manual Sync is in progress" };
+    if (this.syncGroupStillLive()) return { ok: false, output: "Previous Sync process group is still present" };
     // `ob sync` takes a lock on the vault, so a one-shot run started while the
     // continuous daemon holds it fails with "Another sync instance is already
     // running for this vault" — an error for doing something that was never
@@ -390,9 +453,11 @@ export class SyncSupervisor implements SyncBackend {
       this.note(`[admin] ${message}`);
       return { ok: true, output: message };
     }
-    if (this.editPaused || this.manualSyncActive) return { ok: false, output: "Safe Edit or manual Sync is in progress" };
     this.manualSyncActive = true;
-    const res = await obSyncOnce().finally(() => { this.manualSyncActive = false; });
+    const res = await obSyncOnce().finally(() => {
+      this.manualSyncActive = false;
+      if (this.state === "backoff" && !this.restartTimer) this.start();
+    });
     const tail = res.combined.split("\n").filter(Boolean).slice(-5).join("\n");
     if (res.ok) {
       this.note("[admin] Manual sync finished.");
