@@ -31,12 +31,12 @@ export function createSafeEditMcpServer(access:McpAccess) {
   server.registerTool("update_frontmatter",{description:"PREVIEW ONLY: update allowlisted metadata keys, preserving other keys/comments. Never promote archived AI or not_reverified to verified without primary evidence. Review then use apply_edit.",inputSchema:{...base,properties},annotations:{readOnlyHint:true,openWorldHint:false},...meta},async({properties,...input})=>invoke(()=>preview({...input,change:{kind:"frontmatter",properties}},access.label)));
   server.registerTool("create_note",{description:"PREVIEW ONLY: prepare a new Markdown note after duplicate checks. Existing paths are never overwritten. Parent folder must exist. Review then apply_edit.",inputSchema:{...base,content:z.string().min(1).max(100000)},annotations:{readOnlyHint:true,openWorldHint:false},...meta},async({content,...input})=>invoke(()=>preview({...input,change:{kind:"create",content}},access.label)));
   server.registerTool("prepare_canonical_writeback",{
-    description:"M5.4 canonical Micro/Macro/PDF intake: validate the complete sourceChat + original extractedText + completedAnalysis (or Feed Only captureOnly), route in the EXISTING Investment_OS, and PREVIEW add-only Source and Company/Industry/Macro Review with per-step hashes and OAuth-bound tokens. No Vault notes are written. If metadata is missing, stop rather than falling back to legacy Inbox submission. Protected Thesis/Evidence Register/Timeline/Portfolio are never modified.",
+    description:"M5.4 canonical Micro/Macro/PDF intake: validate the sourceChat + investment-selected extractedText + completedAnalysis (or Feed Only captureOnly), route in the EXISTING Investment_OS, and PREVIEW add-only Source and Company/Industry/Macro Review with per-step hashes and OAuth-bound tokens. No Vault notes are written. If metadata is missing, stop rather than falling back to legacy Inbox submission. Protected Thesis/Evidence Register/Timeline/Portfolio are never modified.",
     inputSchema:canonicalInputShape,
     annotations:{readOnlyHint:true,openWorldHint:false},...meta
   },async input=>invoke(()=>prepareCanonicalWriteback(input,access.label)));
   server.registerTool("apply_canonical_writeback",{
-    description:"M5.4 authorized canonical write: after prepare_canonical_writeback diff review, send unchanged input/planId and exact per-step preview tokens. Uses existing OAuth vault:edit, verified idle Sync, Safe Edit CAS/backups, SHA readback and index. Saves Source then Review, reports partial failures without overwriting either note; idempotent retries must prepare anew. Never writes Current Thesis, Evidence Register, Company Timeline or Portfolio.",
+    description:"M5.4 authorized canonical write: after prepare_canonical_writeback diff review, send preparedInput when returned, otherwise unchanged input, plus planId and exact per-step preview tokens. Uses existing OAuth vault:edit, verified idle Sync, Safe Edit CAS/backups, SHA readback and index. Saves Source then Review, reports partial failures without overwriting either note; idempotent retries must prepare anew. Never writes Current Thesis, Evidence Register, Company Timeline or Portfolio.",
     inputSchema:canonicalApplySchema.shape,
     annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},...meta
   },async input=>invoke(()=>applyCanonicalWriteback(input,access.label)));
@@ -69,6 +69,7 @@ export function createSafeEditMcpServer(access:McpAccess) {
   server.registerTool("store_user_attachment",{
     description:"Authenticated add-only user-supplied JPG/PNG/WebP/PDF original binary capture into Vault 07_Sources/ChatGPT/Attachments. Supply ACTUAL base64 file bytes, not extracted text, URL, image ID or invented data. Computes SHA-256, reopens bytes, indexes attachment and returns receipt; repeat bytes are idempotent and existing files cannot be overwritten. The bytes remain untrusted user-provided material, NOT independently verified issuer or broker originals; no OCR, claim verification or mobile Sync is asserted. Requires vault:read + vault:edit and verified idle Obsidian Sync; max 4 MiB. Tool output never includes attachment bytes.",
     inputSchema:{
+      representation:z.enum(["original","redacted_derivative"]).optional().describe("PDF retention requires a separate server approval for these exact bytes and representation."),
       base64:z.string().min(24).max(Math.ceil(MAX_USER_ATTACHMENT_BYTES/3)*4+4).describe("Base64 encoding of exact, accessible user-uploaded image/PDF bytes; DO NOT substitute screenshot transcription or fabricate"),
       contentType:z.enum(["image/jpeg","image/png","image/webp","application/pdf"]).describe("Detected original format; server checks magic bytes")
     },
@@ -77,6 +78,7 @@ export function createSafeEditMcpServer(access:McpAccess) {
   server.registerTool("inspect_user_attachment",{
     description:"Re-open a content-addressed user-uploaded Vault attachment without returning file contents, recompute SHA-256 and report whether stored bytes match. Does not verify publisher authenticity, OCR, sourced claims, or Obsidian device Sync.",
     inputSchema:{
+      representation:z.enum(["original","redacted_derivative"]).optional(),
       sha256:z.string().regex(/^[a-f0-9]{64}$/).describe("Digest from store_user_attachment receipt"),
       contentType:z.enum(["image/jpeg","image/png","image/webp","application/pdf"]).describe("Exact recorded format")
     },annotations:{readOnlyHint:true,openWorldHint:false},...meta

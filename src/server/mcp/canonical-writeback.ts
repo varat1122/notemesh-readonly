@@ -5,9 +5,11 @@
  * A pair is intentionally recoverable, not falsely advertised as atomic:
  * a failed review never rolls back or overwrites a successfully saved source.
  */
+import { createHash } from "node:crypto";
+import { exclusionRanges, selectedWriteback } from "../research-minimization";
 import { z } from "zod";
 import { planInvestmentWriteback } from "../vault/investment-writeback-router";
-import { apply, preview, status } from "../safe-edit/engine";
+import { apply, preview, status, writtenOperationFor } from "../safe-edit/engine";
 import { withPausedSync } from "../safe-edit/sync";
 
 const nonempty = z.string().min(1);
@@ -18,6 +20,7 @@ const canonicalBaseSchema = z.object({
   inputFormat: z.enum(["text", "screenshot", "pdf", "mixed"]),
   sourceKind: z.enum(["broker_research", "issuer_release", "regulatory_filing", "news_media",
     "user_commentary", "archived_chat", "social_repost", "industry_research", "official_macro", "unknown"]),
+  excludedRanges: exclusionRanges.optional(),
   extractedText: nonempty.max(12000),
   sourceChat: nonempty.max(120),
   existingIntakeId:z.string().regex(/^IN-[A-F0-9]{16}$/).optional(),
@@ -79,7 +82,7 @@ export const canonicalApplySchema = z.object({
   authorizations: z.array(canonicalAuthorizationSchema).max(2),
 }).strict();
 
-function planned(input: z.infer<typeof canonicalInputSchema>) {
+function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
   const plan = planInvestmentWriteback(input);
   const workflow = plan.safeEditWorkflow;
   if(!workflow) throw Error("No canonical Safe Edit recipe; sourceChat and analysis/capture mode are required");
@@ -99,7 +102,17 @@ function planned(input: z.infer<typeof canonicalInputSchema>) {
     workflow.readyForNextNews=false;
     workflow.analysisComplete=false;
   }
+  // Bind canonical tokens to every validated, selected input field, even a
+  // claim which changed no rendered note. The schema supplies stable key order.
+  const binding=createHash("sha256").update(JSON.stringify(input)).digest("hex");
   for(const step of workflow.steps){
+    if (step.safeEditRequest) {
+      const key="ICW-"+createHash("sha256").update(step.receiptKey+binding).digest("hex").slice(0,32);
+      step.receiptKey=key;
+      step.safeEditRequest.operationId=key;
+    } else if (step.state==="verified_existing") {
+      step.receiptKey=writtenOperationFor(step.path,step.expectedSha256,actor) ?? step.receiptKey;
+    }
     const allowed = step.kind === "source_intake" ? /^00_Inbox\/ChatGPT\/Investment Intake - IN-[A-F0-9]{16}\.md$/ :
       /^10_Knowledge\/(Company Research|Industry and Concepts|Macro and Markets)\/Investment Review - [^/]+\.md$/;
     if(!allowed.test(step.path) || (step.safeEditRequest &&
@@ -110,8 +123,9 @@ function planned(input: z.infer<typeof canonicalInputSchema>) {
 }
 
 export function prepareCanonicalWriteback(raw:unknown,actor:string) {
-  const input=canonicalInputSchema.parse(raw);
-  const {plan,workflow}=planned(input);
+  const submitted=canonicalInputSchema.parse(raw);
+  const input=selectedWriteback(submitted);
+  const {plan,workflow}=planned(input,actor);
   const previews=[];
   for(const step of workflow.steps) {
     if(step.state!=="needs_create")continue;
@@ -120,7 +134,7 @@ export function prepareCanonicalWriteback(raw:unknown,actor:string) {
     if(!p.previewToken) throw Error("Safe Edit did not issue a fresh preview token");
     previews.push({kind:step.kind,expectedSha256:step.expectedSha256,...p});
   }
-  return {phase:"preview_only",planId:plan.planId,workflowStatus:workflow.status,
+  return {...(submitted.excludedRanges ? {preparedInput:input} : {}),phase:"preview_only",planId:plan.planId,workflowStatus:workflow.status,
     qualityIssues:workflow.qualityIssues,
     steps:workflow.steps.map(({kind,path,state,expectedSha256,receiptKey})=>({kind,path,state,expectedSha256,receiptKey})),
     previews,protectedNotesTouched:false,perDeviceSync:"unverified",writesPerformed:false,
@@ -129,7 +143,9 @@ export function prepareCanonicalWriteback(raw:unknown,actor:string) {
 
 export async function applyCanonicalWriteback(raw:unknown,actor:string) {
   const args=canonicalApplySchema.parse(raw);
-  const {plan,workflow}=planned(args.input);
+  if(args.input.excludedRanges) throw Error("Apply requires the exact selected preparedInput; review a fresh preview for changes");
+  selectedWriteback(args.input);
+  const {plan,workflow}=planned(args.input,actor);
   if(plan.planId!==args.planId) throw Error("Plan identity mismatch; original source or chronology changed");
   const pending=workflow.steps.filter(s=>s.state==="needs_create");
   const ids=pending.map(s=>s.receiptKey);
@@ -159,7 +175,7 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
   }
   // Re-plan from the unchanged source input; trust disk hash/FTS readback, not
   // mere Safe Edit success or a stale pre-write plan.
-  const after=planned(args.input).workflow;
+  const after=planned(args.input,actor).workflow;
   return {phase:"apply_verified_or_pending",planId:plan.planId,
     status:after.status,readyForNextNews:after.readyForNextNews,
     qualityIssues:after.qualityIssues,

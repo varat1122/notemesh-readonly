@@ -5,6 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import { db } from "../db";
+import { splitFrontmatter } from "./markdown";
 import { readNote } from "./notes";
 import { searchVault } from "./queries";
 import type { WritebackInput, WritebackPlan } from "./investment-writeback-router";
@@ -82,6 +83,28 @@ function toStep(kind:CanonicalSafeEditStep["kind"],path:string,content:string,ta
       change:{kind:"create",content}}:null};
 }
 
+// Older canonical creates used the path and exact rendered digest as the ID.
+function legacyCreateReceipt(step: CanonicalSafeEditStep): "absent" | "verified" | "conflict" {
+  const journal = db();
+  if (!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_edit_operations'").get())
+    return "absent";
+  const row = journal.prepare(`SELECT status, after_hash, receipt, id, json_extract(payload,'$.path') AS path,
+    json_extract(payload,'$.change.kind') AS kind
+    FROM safe_edit_operations WHERE id=? OR (json_extract(payload,'$.path')=?
+    AND json_extract(payload,'$.change.kind')='create' AND status='written')
+    ORDER BY (id=?) DESC LIMIT 1`).get(step.receiptKey,step.path,step.receiptKey) as
+    {status:string;after_hash:string;receipt:string|null;id:string;path:string;kind:string} | undefined;
+  if (!row) return "absent";
+  try {
+    const r = JSON.parse(row.receipt ?? "null");
+    if (row.status === "written" && row.kind === "create" && row.id === step.receiptKey && row.path === step.path &&
+        row.after_hash === step.expectedSha256 && r?.operationId === row.id && r.path === row.path &&
+        r.beforeHash === sha("") && r.afterHash === row.after_hash && r.write === "written" && r.readback === "verified" && r.reindex === "verified")
+      return "verified";
+  } catch { /* An unreadable receipt cannot prove a previous write. */ }
+  return "conflict";
+}
+
 export function buildCanonicalSafeEditWorkflow(
   input:WritebackInput,plan:WritebackPlan
 ):CanonicalSafeEditWorkflow{
@@ -117,10 +140,12 @@ export function buildCanonicalSafeEditWorkflow(
     `source_url: ${yaml(input.sourceUrl)}`,`event_date: ${yaml(event)}`,
     `published_at: ${yaml(published)}`,`attachment_status: ${yaml(attachment)}`,
     `attachment_path: ${yaml(plan.sourceCapture.rawAttachmentPath)}`,
+    `selected_text_sha256: ${plan.sourceCapture.selectedTextSha256}`,
+    `verified_original_byte_sha256: ${yaml(plan.sourceCapture.verifiedOriginalByteSha256)}`,
     `source_text_sha256: ${sha(input.extractedText)}`,"---","",
     `# Attributed User Source — ${plan.planId}`,"",
     `Source token: ${tag}`,"",
-    "## User-supplied original language text","",
+    "## Selected user-supplied investment text (original language)","",
     originalFence(input.extractedText),
     "## Evidence boundary","",
     "The submitted text and attribution are preserved, but issuer/broker authenticity and claim truth were not independently verified by this receipt.",""
@@ -157,6 +182,7 @@ export function buildCanonicalSafeEditWorkflow(
       `- ${row.metric} ${row.period}: ${row.oldValue} → ${row.newValue} ${row.unit} (attributed vintages)`),
     ""
   ]:[];
+  const sourceProvenanceLine = `- Selected source record: ${wiki(rawPath)}`;
   const reviewContent=[
     "---","type: investment_research_review","source_type: chatgpt_analysis",
     "verification: not_reverified","status: analyst_review_not_user_endorsed",
@@ -178,7 +204,7 @@ export function buildCanonicalSafeEditWorkflow(
     `# Investment Review — ${safeSubject(subject)} — ${plan.planId}`,"",
     `Source token: ${tag}`,"",
     "## Source provenance","",
-    `- Exact user-supplied source: ${wiki(rawPath)}`,
+    sourceProvenanceLine,
     `- Original publication/source authentication: not verified by this workflow`,
     `- Event date: ${event??"unknown"}; publication date: ${published??"unknown"}`,
     "","## Research analysis (AI interpretation; not approved Thesis)","",
@@ -203,7 +229,23 @@ export function buildCanonicalSafeEditWorkflow(
   const legacyConflict=Boolean(legacy&&legacy!==reviewPath&&
     db().prepare("SELECT 1 FROM notes WHERE path=? LIMIT 1").get(legacy))||Boolean(otherCanonical);
   const sourceStep=toStep("source_intake",rawPath,sourceContent,tag,false);
-  const reviewStep=captureOnly?null:toStep("canonical_review",reviewPath,reviewContent,tag,hasSourceMatch||legacyConflict);
+  let reviewStep=captureOnly?null:toStep("canonical_review",reviewPath,reviewContent,tag,hasSourceMatch||legacyConflict);
+  if (plan.sourceIdentity.existingSourcePath &&
+      !Object.hasOwn(splitFrontmatter(sourceContent).data,"selected_text_sha256")) {
+    const sourceReceipt = legacyCreateReceipt(sourceStep);
+    if (sourceReceipt === "conflict") {
+      sourceStep.state = "hold_conflict";
+      if (reviewStep) {reviewStep.state = "hold_conflict";reviewStep.safeEditRequest = null;}
+    } else if (sourceReceipt === "verified" && sourceStep.state === "verified_existing" && reviewStep?.state === "hold_conflict") {
+      // Only the server-generated provenance line differed in that renderer.
+      // Retain every byte of the freshly rendered analysis, metadata and links.
+      const legacyContent = reviewContent.replace("\n" + sourceProvenanceLine + "\n",
+        `\n- Exact user-supplied source: ${wiki(rawPath)}\n`);
+      const historical = toStep("canonical_review",reviewPath,legacyContent,tag,true);
+      if (historical.readbackVerified && legacyCreateReceipt(historical) === "verified")
+        reviewStep = historical;
+    }
+  }
   if(reviewStep&&qualityIssues.length){
     reviewStep.state="hold_quality_gate";
     reviewStep.safeEditRequest=null;
@@ -229,7 +271,7 @@ export function buildCanonicalSafeEditWorkflow(
       "For each needs_create step, call the existing Safe Edit preview_edit tool with the exact safeEditRequest, then apply_edit using its token and beforeHash, in source-then-review order; never assume this read-only recipe wrote anything.",
       "For captureOnly, save and verify just the attributed raw Source. Return source_saved_analysis_pending, not a completed Research Review. Later retry the SAME source with completedAnalysis to create the linked review without duplicating the Source.",
       "After each apply, require receipt.write/readback/reindex all verified. Retry by re-running this planner and checking hashes; never overwrite a changed note.",
-      "If hold_event_review, reconcile original economic event/source and old broker vintage before a new canonical review. Preserve the raw source independently.",
+      "If hold_event_review, reconcile original economic event/source and old broker vintage before a new canonical review. Keep the selected Source independently traceable.",
       "Run this planner again after writes: only saved_verified and readyForNextNews=true prove server file/readback/search index for both required notes. For screenshot/PDF without a hash-verified attachment this is TEXT-ONLY preservation; per-device Obsidian Sync still unverified.",
       "Existing Company/Industry Hub links are bidirectional Obsidian backlinks; this workflow does not imply a material Company Timeline update or revise protected files."
     ]

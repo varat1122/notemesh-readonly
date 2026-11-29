@@ -1,3 +1,5 @@
+import { assertPdfRetention } from "./pdf-retention";
+import { assertResearchSelection } from "./research-minimization";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -128,6 +130,8 @@ export function captureOriginalDocumentBytes(input:DocumentArchiveInput):Documen
   if(input.contentType==="application/pdf"&&!input.bytes.subarray(0,5).equals(Buffer.from("%PDF-")))
     throw new Error("file_is_not_pdf");
   const digest=sha256(input.bytes);
+  assertResearchSelection([input.originalSource,input.retrievedFrom,input.responseEtag,input.responseLastModified]);
+  if(input.contentType==="application/pdf" || input.bytes.subarray(0,5).toString("ascii")==="%PDF-") assertPdfRetention(digest,"original");
   const archive=db();
   const existing=archive.prepare("SELECT * FROM source_snapshots WHERE source_key = ? AND sha256 = ?")
     .get(key,digest) as Row|undefined;

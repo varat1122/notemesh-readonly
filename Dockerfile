@@ -36,7 +36,7 @@ COPY scripts/ob-readonly.mjs /app/ob-readonly.mjs
 COPY scripts/cloud-sync-preflight.mjs /app/cloud-sync-preflight.mjs
 # PR #135 operator procedure; run by hand with the app stopped, never at boot.
 COPY scripts/account-issuer-cleanup.mjs /app/account-issuer-cleanup.mjs
-COPY scripts/intake-importer.cjs /app/scripts/intake-importer.cjs
+COPY scripts/intake-importer.cjs scripts/research-selection.cjs /app/scripts/
 RUN chmod 755 /app/ob-readonly.mjs
 ENV OB_BIN=/app/ob-readonly.mjs
 ENV CLOUD_INTAKE=1

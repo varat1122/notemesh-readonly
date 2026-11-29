@@ -1,3 +1,4 @@
+import { assertResearchSelection, isResearchPath } from "../research-minimization";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -204,6 +205,7 @@ export function preview(input:unknown,actor:string) {
   assertEnabled();const p=previewSchema.parse(input);const t=target(p.path);p.path=t.rel;
   if(store().prepare("SELECT 1 FROM safe_edit_operations WHERE json_extract(payload,'$.path')=? AND status='writing' LIMIT 1").get(p.path)) throw Error("This path has an interrupted operation; administrator recovery required");
   const before=read(t.abs);
+  if(isResearchPath(p.path)) assertResearchSelection([p,before]);
   if(p.change.kind==="create"?before!==null:before===null) throw Error("Create never overwrites; other edits require an existing note");
   const existing=store().prepare("SELECT * FROM safe_edit_operations WHERE id=?").get(p.operationId) as RecordRow|undefined;
   if(existing) {
@@ -226,6 +228,7 @@ export function preview(input:unknown,actor:string) {
   if(size.n>=1000||size.bytes+200_000>20_000_000) throw Error("Safe Edit journal quota reached; administrator archival required");
   document(before??"");checkEvidence(p,before??"");
   const after=calculate(p,before??"",actor);
+  if(isResearchPath(p.path)) assertResearchSelection(after);
   const afterMetadata=document(after).data,beforeMetadata=document(before??"").data;
   if(afterMetadata.verification==="verified_against_primary"&&beforeMetadata.verification!=="verified_against_primary") {
     if(p.evidence?.verification!=="verified_against_primary" || ["archived_ai","chatgpt_analysis"].includes(String(afterMetadata.source_type))) throw Error("Primary verification cannot be asserted by note content without a primary evidence review");
@@ -296,6 +299,14 @@ function atomic(r:RecordRow,p:PreviewInput) {
     fs.fsyncSync(fd);
   } finally {if(temp) fs.rmSync(temp,{force:true});fs.closeSync(fd);}
 }
+/** Recover the actual actor-bound journal receipt when later analysis reuses an immutable Source. */
+export function writtenOperationFor(path: string, afterHash: string, actor: string): string | undefined {
+  const record = store().prepare(`SELECT id FROM safe_edit_operations
+    WHERE status='written' AND actor=? AND after_hash=? AND json_extract(payload,'$.path')=?
+    ORDER BY rowid DESC LIMIT 1`).get(actor, afterHash, path) as {id:string} | undefined;
+  return record?.id;
+}
+
 export function status(id:string,actor:string) {
   const r=owned(id,actor);
   return {operationId:id,status:r.status,path:(JSON.parse(r.payload) as PreviewInput).path,
@@ -308,6 +319,7 @@ export function apply(input:unknown,actor:string) {
   if(Date.now()>r.expires) throw Error("Preview expired; review a fresh diff");
   if(requiresApproval(r)&&!r.approval) throw Error("Explicit admin approval of this exact thesis diff is required; open approvalUrl");
   const p=JSON.parse(r.payload) as PreviewInput;
+  if(isResearchPath(p.path)) assertResearchSelection([p,r.before_text,r.after_text]);
   if(r.status==="writing") throw Error("Interrupted write: inspect receipt and backup; do not replay without recovery review");
   // Cross-process lock deliberately has no stale timeout. A crash requires
   // administrator recovery, rather than silently racing an unknown writer.

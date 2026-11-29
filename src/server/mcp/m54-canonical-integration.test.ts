@@ -302,3 +302,122 @@ it("M54-F07 fault during second create preserves verified source and refuses bli
     expect(String((refused.content as Array<{text?:string}>)[0]?.text)).toMatch(/interrupted operation/i);
   }finally{vi.restoreAllMocks();await c.close();}
 });
+
+it("persists only the selected PDF source through Feed Only, typed review, index, links, preview and retry", async () => {
+  const {createHash}=await import("node:crypto");
+  const {db}=await import("../db");
+  const {searchVault}=await import("../vault/queries");
+  const source="Synthetic Author A attributes the model to Synthetic Executive B.\n| FY27 EPS | USD 2.10 |\nFootnote 4: constant FX; a material banking conflict is disclosed.";
+  const privateBlock="\nLicensed to: Recipient CanaryJade\nAnalyst contacts: canaryjade@example.invalid, Tel: +1 202 555 0186\nWatermark: DIST-JADE-7512";
+  const feed={...news,inputFormat:"pdf",topic:"Selected vintage fixture",extractedText:source+privateBlock,
+    completedAnalysis:undefined,researchReview:undefined,captureOnly:true,
+    excludedRanges:[{start:source.length,end:source.length+privateBlock.length,category:"licensed_recipient"}]};
+  const c=await connect();
+  const canaries=["CanaryJade","example.invalid","DIST-JADE-7512","+1 202 555 0186"];
+  const clean=(value:unknown)=>{for(const marker of canaries)expect(JSON.stringify(value)).not.toContain(marker);};
+  try {
+    const p=await prepare(c.client,feed);
+    clean(p);
+    expect(p.preparedInput.extractedText).toBe(source);
+    expect(p.previews).toHaveLength(1);
+    const incorrect=await c.client.callTool({name:"apply_canonical_writeback",arguments:{
+      input:feed,planId:p.planId,authorizations:tokenRows(p)}});
+    expect(incorrect.isError).toBe(true);
+    const changed=await c.client.callTool({name:"apply_canonical_writeback",arguments:{
+      input:{...p.preparedInput,topic:"Different review scope"},planId:p.planId,authorizations:tokenRows(p)}});
+    expect(changed.isError).toBe(true);
+    const saved=await commit(c.client,p.preparedInput,p);
+    clean(saved);
+    expect(saved.status).toBe("source_saved_analysis_pending");
+    const body=fs.readFileSync(path.join(vault,p.steps[0].path),"utf8");
+    expect(body).toContain(source);
+    expect(body).toContain("selected_text_sha256: "+createHash("sha256").update(source).digest("hex"));
+    expect(body).toContain("verified_original_byte_sha256: null");
+    const review={...p.preparedInput,captureOnly:false,researchReview:news.researchReview};
+    const rp=await prepare(c.client,review);
+    expect(rp.planId).toBe(p.planId);
+    expect(rp.steps[0].receiptKey).toBe(p.previews[0].operationId);
+    clean(await commit(c.client,review,rp));
+    expect((await prepare(c.client,review)).previews).toHaveLength(0);
+    expect((await prepare(c.client,{...review,extractedText:source.replace("2.10","2.40")})).planId).not.toBe(p.planId);
+    expect(searchVault("CanaryJade",{limit:10}).hits).toHaveLength(0);
+    for(const table of ["notes","notes_fts","safe_edit_operations"]){
+      clean(db().prepare("SELECT * FROM "+table).all());
+    }
+    const scan=(dir:string)=>{for(const entry of fs.readdirSync(dir,{withFileTypes:true})){
+      const file=path.join(dir,entry.name);
+      if(entry.isDirectory())scan(file);
+      else if(entry.isFile()){const bytes=fs.readFileSync(file);for(const marker of canaries)expect(bytes.includes(Buffer.from(marker))).toBe(false);}
+    }};
+    scan(root);
+  }finally{await c.close();}
+});
+
+it("refuses classified recipient reuse in entities or typed prose before creating a preview",async()=>{
+  const c=await connect();
+  const prefix="Synthetic EPS USD 3.20.\n";
+  const removed="Licensed to: Synthetic Recipient";
+  try{
+    for(const extra of [{entities:["Synthetic Recipient"]},{attributedOrigin:"Synthetic Recipient"},
+      {researchReview:{...news.researchReview,mechanismTh:"licensed.user@example.invalid"}}]){
+      const result=await c.client.callTool({name:"prepare_canonical_writeback",arguments:{
+        ...news,...extra,extractedText:prefix+removed,excludedRanges:[{start:prefix.length,end:prefix.length+removed.length,category:"licensed_recipient"}]}});
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("RESEARCH_SELECTION_REQUIRED");
+      expect(JSON.stringify(result.content)).not.toContain("licensed.user@");
+    }
+  }finally{await c.close();}
+});
+
+it("reuses receipt-bound pre-selection Source and Review bytes across an upgrade", async () => {
+  const {default: fixture} = await import("./m54-preselection.fixture.json");
+  const {preview,apply,status} = await import("../safe-edit/engine");
+  const {db} = await import("../db");
+  const c = await connect();
+  const [source,review] = fixture.notes;
+  const read = (note: typeof source) => fs.readFileSync(path.join(vault,note.path),"utf8");
+  const install = (note: typeof source) => {
+    const p = preview({operationId:note.operationId,path:note.path,reason:"Synthetic pre-upgrade fixture",
+      change:{kind:"create",content:note.content}},access.label);
+    expect(p.afterHash).toBe(note.sha256);
+    const written = apply({operationId:note.operationId,previewToken:p.previewToken,expectedHash:p.beforeHash},access.label);
+    expect(written.receipt).toMatchObject({operationId:note.operationId,path:note.path,afterHash:note.sha256,
+      write:"written",readback:"verified",reindex:"verified"});
+  };
+  try {
+    install(source);
+    const feed = await prepare(c.client,{...fixture.input,completedAnalysis:undefined,researchReview:undefined,captureOnly:true});
+    expect(feed.previews).toHaveLength(0);
+    expect(feed.steps[0].receiptKey).toBe(source.operationId);
+    // A real pre-upgrade Feed Only receipt can be continued by the new renderer.
+    const continuation = await prepare(c.client,fixture.input);
+    expect(continuation.steps.map((s:any) => s.state)).toEqual(["verified_existing","needs_create"]);
+    const previewRow = db().prepare("SELECT after_text FROM safe_edit_operations WHERE id=?").get(continuation.previews[0].operationId) as {after_text:string};
+    expect(previewRow.after_text).toContain("Selected source record:");
+    expect(read(source)).toBe(source.content);
+    install(review);
+    const before = db().prepare("SELECT count(*) AS n FROM safe_edit_operations").get();
+    const saved = await prepare(c.client,fixture.input);
+    expect(saved.steps.map((s:any) => s.receiptKey)).toEqual(fixture.notes.map(n => n.operationId));
+    expect(saved.steps.map((s:any) => s.expectedSha256)).toEqual(fixture.notes.map(n => n.sha256));
+    expect(saved.previews).toHaveLength(0);
+    const replay = await commit(c.client,fixture.input,saved);
+    expect(replay.status).toBe("saved_verified");
+    expect(replay.receipts).toHaveLength(0);
+    expect(db().prepare("SELECT count(*) AS n FROM safe_edit_operations").get()).toEqual(before);
+    for(const note of fixture.notes) {
+      expect(read(note)).toBe(note.content);
+      expect(status(note.operationId,access.label).afterHash).toBe(note.sha256);
+    }
+    const changed = await prepare(c.client,{...fixture.input,researchReview:{...fixture.input.researchReview,mechanismTh:"สมมติฐานใหม่"}});
+    expect(changed.steps[1].state).toBe("hold_conflict");
+    const receipt = status(review.operationId,access.label).receipt;
+    db().prepare("UPDATE safe_edit_operations SET receipt=? WHERE id=?").run(JSON.stringify({...receipt,afterHash:"0".repeat(64)}),review.operationId);
+    expect((await prepare(c.client,fixture.input)).steps[1].state).toBe("hold_conflict");
+    db().prepare("UPDATE safe_edit_operations SET receipt=? WHERE id=?").run(JSON.stringify(receipt),review.operationId);
+    fs.appendFileSync(path.join(vault,review.path),"altered synthetic bytes");
+    expect((await prepare(c.client,fixture.input)).steps[1].state).toBe("hold_conflict");
+    db().prepare("UPDATE safe_edit_operations SET after_hash=? WHERE id=?").run("0".repeat(64),source.operationId);
+    expect((await prepare(c.client,fixture.input)).steps.map((s:any)=>s.state)).toEqual(["hold_conflict","hold_conflict"]);
+  } finally {await c.close();}
+});

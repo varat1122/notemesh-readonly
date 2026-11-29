@@ -1,0 +1,42 @@
+{
+  "producer": "b1d0ad85f026a68e3681a240aacfdf5ccbc96098",
+  "input": {
+    "domain": "company",
+    "entities": [
+      "NVDA"
+    ],
+    "topic": "Synthetic upgrade fixture",
+    "sourceKind": "archived_chat",
+    "inputFormat": "text",
+    "sourceChat": "Micro 251026",
+    "extractedText": "Synthetic issuer reports FY27 patent revenue USD 2.1bn.",
+    "completedAnalysis": "## สรุป\nข้อมูลสมมติสำหรับระบบทดสอบ ไม่ใช้ปรับ Thesis.",
+    "contentTypes": [
+      "reported_fact"
+    ],
+    "sourceChannel": "archived_chat",
+    "originalDocumentAccess": "not_obtained",
+    "researchReview": {
+      "headlineTh": "ทดสอบข้อมูล NVIDIA สำหรับระบบ",
+      "whatChangedTh": "ข้อมูลสมมติ ไม่มีเหตุการณ์จริง",
+      "mechanismTh": "ยังไม่มีหลักฐานด้านรายได้และกำไร",
+      "thesisImplicationTh": "ไม่เปลี่ยน Thesis",
+      "counterEvidenceTh": "ยังไม่ตรวจหลักฐานต้นฉบับ",
+      "requiredEvidenceTh": "ต้องตรวจข้อมูลบริษัทก่อนใช้จริง"
+    }
+  },
+  "notes": [
+    {
+      "path": "00_Inbox/ChatGPT/Investment Intake - IN-488426D82ED7F386.md",
+      "operationId": "ICW-038c7d698ce459e6f3a30c39c3858786",
+      "sha256": "b020c2b5aa3d18516ef49a62c8ba7bb9f73b8f76a0a3ce9c190f40ff54793d63",
+      "content": "---\ntype: investment_source_intake\nsource_type: user_supplied\nverification: not_reverified\nstatus: user_input_not_publisher_verified\nintake_id: \"IN-488426D82ED7F386\"\nsource_chat: \"Micro 251026\"\nsource_kind: \"archived_chat\"\ninput_format: \"text\"\nsource_language: null\nattributed_publisher: null\nsource_url: null\nevent_date: null\npublished_at: null\nattachment_status: \"not_verified\"\nattachment_path: null\nsource_text_sha256: ff78e102cd44be32894be9e0e67c6b1bbde71f7795ca8860574c13f7031e42f1\n---\n\n# Attributed User Source — IN-488426D82ED7F386\n\nSource token: InvestmentIntake488426D82ED7F386\n\n## User-supplied original language text\n\n```text\nSynthetic issuer reports FY27 patent revenue USD 2.1bn.\n```\n\n## Evidence boundary\n\nThe submitted text and attribution are preserved, but issuer/broker authenticity and claim truth were not independently verified by this receipt.\n"
+    },
+    {
+      "path": "10_Knowledge/Company Research/Investment Review - NVDA - IN-488426D82ED7F386.md",
+      "operationId": "ICW-5749107f6a30095c182b60ee75adb2e0",
+      "sha256": "014895be7905a7ce2848490923736f5e3eda055af24ca35ebe5841fc5c6fb1f7",
+      "content": "---\ntype: investment_research_review\nsource_type: chatgpt_analysis\nverification: not_reverified\nstatus: analyst_review_not_user_endorsed\nintake_id: \"IN-488426D82ED7F386\"\nsource_chat: \"Micro 251026\"\nsource_kind: \"archived_chat\"\nattributed_publisher: null\nsource_channel: \"archived_chat\"\nattributed_origin: null\noriginal_document_access: \"not_obtained\"\nevent_date: null\npublished_at: null\nreview_scope: \"company\"\ncontent_types: [\"reported_fact\"]\ncompany_hubs: [\"01_Companies/NVDA.md\"]\nindustry_hubs: []\noriginal_source_path: \"00_Inbox/ChatGPT/Investment Intake - IN-488426D82ED7F386.md\"\n---\n\n# Investment Review — NVDA — IN-488426D82ED7F386\n\nSource token: InvestmentIntake488426D82ED7F386\n\n## Source provenance\n\n- Exact user-supplied source: [[00_Inbox/ChatGPT/Investment Intake - IN-488426D82ED7F386]]\n- Original publication/source authentication: not verified by this workflow\n- Event date: unknown; publication date: unknown\n\n## Research analysis (AI interpretation; not approved Thesis)\n\n# ทดสอบข้อมูล NVIDIA สำหรับระบบ\n\n## What Changed / New vs Known\n\nข้อมูลสมมติ ไม่มีเหตุการณ์จริง\n\n## Fundamental / Macro Mechanism\n\nยังไม่มีหลักฐานด้านรายได้และกำไร\n\n## Thesis & Valuation Implication\n\nไม่เปลี่ยน Thesis\n\n## Counter-evidence\n\nยังไม่ตรวจหลักฐานต้นฉบับ\n\n## Required Evidence / What to Watch\n\nต้องตรวจข้อมูลบริษัทก่อนใช้จริง\n\n\n## Canonical knowledge links\n\n- [[01_Companies/NVDA]] — primary_subject, caller-declared\n\n## Ingestion safety\n\n- Linked companies are not independent new events or verified customer/supplier relationships.\n- This note does not change Current Thesis, Evidence Register, Portfolio or Company Evolution Timeline.\n- Duplicate, pricing, market expectation and broker versions still require original-source adjudication.\n"
+    }
+  ]
+}

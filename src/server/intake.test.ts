@@ -29,3 +29,40 @@ it('offers only additive submission, no vault mutations, with write annotation',
 it('submits through MCP, deduplicates retries, leaves vault empty',async()=>{const a=await client.callTool({name:'submit_investment_notes',arguments:input});const b=await client.callTool({name:'submit_investment_notes',arguments:input});expect(a.isError).not.toBe(true);expect(a.content).toEqual(b.content);expect(fs.readdirSync(path.join(root,'vault'))).toEqual([]);});
 it('rejects malformed and oversized input',async()=>{const {enqueue}=await import('./intake');expect(()=>enqueue({...input,notes:[]})).toThrow();expect(()=>enqueue({...input,notes:[{...input.notes[0],analysis:'x'.repeat(30001)}]})).toThrow();expect(()=>enqueue({...input,extra:'forbidden'})).toThrow();});
 it('persists queue and acknowledges without touching vault',async()=>{const {enqueue,nextIntake,acknowledge,intakeStatus}=await import('./intake');const r=enqueue(input);expect(nextIntake()?.id).toBe(r.id);expect(intakeStatus(r.id).status).toBe('queued');acknowledge({id:r.id,status:'imported',paths:['00_Inbox/test.md'],message:'fixture'});expect(nextIntake()).toBe(null);expect(enqueue(input).status).toBe('imported');expect(()=>intakeStatus('0'.repeat(64))).toThrow();expect(fs.readdirSync(path.join(root,'vault'))).toEqual([]);});
+
+it("minimizes the legacy submission before queue serialization, dedup, receiver delivery and receipt",async()=>{
+  const {nextIntake,acknowledge}=await import("./intake");
+  const {db}=await import("./db");
+  const permitted="Synthetic Analyst Oak: EPS 1.30; methodology and conflict on p.8";
+  const excluded="\nRecipient ID: LegacyMarker991";
+  const item={...input.notes[0],userInput:permitted+excluded,
+    excludedRanges:[{start:permitted.length,end:(permitted+excluded).length,category:"licensed_recipient"}]};
+  const submit=(arg:unknown)=>client.callTool({name:"submit_investment_notes",arguments:arg as Record<string,unknown>});
+  const submitted=await submit({...input,notes:[item]});
+  expect(submitted.isError).not.toBe(true);
+  const next=nextIntake();
+  expect(next?.payload.notes[0].userInput).toBe(permitted);
+  expect(JSON.stringify(next)).not.toContain("LegacyMarker991");
+  const repeated=await submit({...input,notes:[{...input.notes[0],userInput:permitted}]});
+  expect(repeated.content).toEqual(submitted.content);
+  const wrong=await submit({...input,notes:[{...item,relatedNotes:["recipientEmail: forbidden@example.invalid"]}]});
+  expect(wrong.isError).toBe(true);
+  expect(()=>acknowledge({id:next!.id,status:"imported",paths:[],message:"Recipient ID: LegacyMarker991"})).toThrow("RESEARCH_SELECTION_REQUIRED");
+  expect(JSON.stringify(db().prepare("SELECT * FROM intake_queue").all())).not.toMatch(/LegacyMarker991|forbidden@example/);
+  acknowledge({id:next!.id,status:"imported",paths:[],message:"Synthetic receipt"});
+});
+
+it("guards the standalone importer before its replay archive and writes only selected fields on import", async()=>{
+  const {createRequire}=await import("node:module");
+  const {createHash}=await import("node:crypto");
+  const importer=createRequire(import.meta.url)(path.resolve("scripts/intake-importer.cjs"));
+  const archive=path.join(root,"receiver-packages");
+  const vault=path.join(root,"vault");
+  const wrap=(payload:unknown)=>({payload,created:"2026-11-29T07:00:00Z",id:createHash("sha256").update(JSON.stringify(payload)).digest("hex")});
+  expect(()=>importer.importItem(wrap({...input,notes:[{...input.notes[0],analysis:"Licensed to: ReceiverCanary"}]}),vault,archive)).toThrow("RESEARCH_SELECTION_REQUIRED");
+  expect(fs.existsSync(archive)).toBe(false);
+  const selected=wrap(input);
+  const paths=importer.importItem({...selected,ignoredTransportAnnotation:"ReceiverCanary"},vault,archive);
+  for (const rel of paths) expect(fs.readFileSync(path.join(vault,rel),"utf8")).not.toContain("ReceiverCanary");
+  expect(JSON.parse(fs.readFileSync(path.join(archive,selected.id,"package.json"),"utf8"))).toEqual({...selected,created:new Date(selected.created).toISOString()});
+});

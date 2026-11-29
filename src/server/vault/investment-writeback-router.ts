@@ -16,6 +16,8 @@ import { buildCanonicalSafeEditWorkflow, type CanonicalSafeEditWorkflow } from "
 import type { ThaiResearchReview } from "./research-quality-m55";
 import {resolveSourceIdentityM56, type SourceIdentityResolution} from "./source-identity-m56";
 
+import {selectedWriteback, type ExclusionRanges} from "../research-minimization";
+
 export type IntakeFormat = "text"|"screenshot"|"pdf"|"mixed";
 export type IntakeSource = "broker_research"|"issuer_release"|"regulatory_filing"|"news_media"|"user_commentary"|"archived_chat"|"social_repost"|"industry_research"|"official_macro"|"unknown";
 export interface WritebackInput {
@@ -25,6 +27,7 @@ export interface WritebackInput {
   inputFormat:IntakeFormat;
   sourceKind:IntakeSource;
   extractedText:string;
+  excludedRanges?:ExclusionRanges;
   sourceLanguage?:string|null;
   sourceUrl?:string|null;
   publisher?:string|null;
@@ -66,6 +69,8 @@ export interface WritebackPlan {
   sourceIdentity:SourceIdentityResolution;
   sourceCapture:{
     textDigest:string;
+    selectedTextSha256:string;
+    verifiedOriginalByteSha256:string|null;
     extractedTextIsOriginalBinary:false;
     rawAttachmentPath:string|null;
     attachmentVerified:boolean;
@@ -176,13 +181,15 @@ function sourceEventCandidates(issuers:string[],sourceUrl:string|null|undefined,
   return {candidatePaths:paths.slice(0,12),scanTruncated:rows.length>max||paths.length>12};
 }
 
-export function planInvestmentWriteback(input:WritebackInput):WritebackPlan{
+export function planInvestmentWriteback(submitted:WritebackInput):WritebackPlan{
+  const input=selectedWriteback(submitted);
   if(!input.entities.length||input.entities.length>6||input.entities.some(x=>T(x).length<1||x.length>120))
     throw Error("Provide 1-6 nonempty declared entities or domains, never infer an issuer from co-mentions");
   if(!T(input.topic)||input.topic.length>250)throw Error("topic must be 1-250 characters");
   if(!T(input.extractedText)||input.extractedText.length>MAX_TEXT)
     throw Error("Provide faithful extractedText, 1 to 12000 characters");
   if(input.sourceUrl&&input.sourceUrl.length>1000)throw Error("sourceUrl too long");
+  if(input.rawAttachmentPath?.startsWith("07_Sources/ChatGPT/Attachments/Redacted/")) throw Error("REDACTED_DERIVATIVE_IS_NOT_ORIGINAL");
   if(input.rawAttachmentPath&&input.rawAttachmentPath.length>600)throw Error("attachment path too long");
   if(Boolean(input.rawAttachmentSha256)!==Boolean(input.rawAttachmentContentType))
     throw Error("rawAttachmentSha256 and rawAttachmentContentType must be supplied together");
@@ -295,10 +302,10 @@ export function planInvestmentWriteback(input:WritebackInput):WritebackPlan{
   if(candidateEventPaths.length)warnings.push("Matching-title historical research candidates require same original event/source/date review before creating a new distinct analysis; selection is not a deduplication verdict.");
   if(sameSourceEvent)warnings.push("Existing issuer/date/original-URL source records found: review original event and provenance before creating a second Timeline entry. This is NOT a verified duplicate classification.");
   if(input.inputFormat!=="text"&&!verifiedAttachment)
-    warnings.push("No verified, matching original image/PDF attachment bytes; call scoped Safe Edit store_user_attachment first.");
+    warnings.push("Original attachment bytes unverified. Selected research can proceed independently; archive only with separate retention authority.");
   const routes:Route[]=[
     {kind:"raw_input",action:rawExists?"link_existing_or_hold":"candidate_create",path:rawPath,
-      reason:rawExists?"A note with the deterministic intake ID already exists; inspect identity/hash before linking.":"Preserve exact supplied text and attribution with a traceable link to actual image/PDF if available.",requiresReview:true},
+      reason:rawExists?"A note with the deterministic intake ID already exists; inspect identity/hash before linking.":"Preserve selected investment text and attribution with a traceable link to actual image/PDF if available.",requiresReview:true},
     {kind:"research_review",action:reviewExists?"link_existing_or_hold":"candidate_create",path:reviewPath,
       reason:candidateEventPaths.length?
         "Possible prior event research exists: inspect original source, event date, metric and period before creating a distinct analysis; never count reposts twice.":
@@ -320,8 +327,8 @@ export function planInvestmentWriteback(input:WritebackInput):WritebackPlan{
     routes.push({kind:"claim_registry_candidate",action:"candidate_create",path:null,requiresReview:true,
       reason:"Claim-level metric/period/units submitted, but original source and historical duplicates require verification before a unique canonical claim ID."});
   const needed=[
-    "Preserve user text verbatim in a non-protected raw intake note using separately authorized Safe Edit and verify its receipt.",
-    verifiedAttachment?"Link the hash-verified original user attachment in the raw intake note; preserve original language and distinguish source attribution.":"For screenshot/PDF, archive its actual bytes with Safe Edit store_user_attachment and inspect it before claiming raw attachment preservation.",
+    "Preserve the selected investment text and minimum attribution in a non-protected raw intake note using separately authorized Safe Edit and verify its receipt.",
+    verifiedAttachment?"Link the hash-verified original user attachment in the raw intake note; preserve original language and distinguish source attribution.":"Continue with the selected extraction; any original archive requires separate permission and verified byte readback.",
     "Read selected historical notes in full; confirm same event, same broker/model vintage, report date, primary provenance and conflicting evidence.",
     duplicates?"Link the already registered matching Claim ID; do not add a second structured metric or mark an old event as new.":
       "Resolve duplicate/new/added_detail/correction/unresolved before writing an event or new structured claim.",
@@ -335,7 +342,8 @@ export function planInvestmentWriteback(input:WritebackInput):WritebackPlan{
     sourceLanguage:input.sourceLanguage?T(input.sourceLanguage):null,
     sourceIdentity,
     sourceCapture:{
-      textDigest:sourceIdentity.textSha256,extractedTextIsOriginalBinary:false,
+      textDigest:sourceIdentity.textSha256,selectedTextSha256:sourceIdentity.textSha256,
+      verifiedOriginalByteSha256:verifiedAttachment ? input.rawAttachmentSha256??null : null,extractedTextIsOriginalBinary:false,
       rawAttachmentPath:actualAttachmentPath,
       attachmentVerified:verifiedAttachment,originalSourceVerified:false,
       preservation:verifiedAttachment?"stored_original_user_bytes":"needs_safe_edit_raw_capture"

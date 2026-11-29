@@ -1,3 +1,4 @@
+import { assertNoExcludedReferences, assertResearchSelection, exclusionRanges, selectText } from "./research-minimization";
 import crypto from "node:crypto";
 import { z } from "zod";
 import { db } from "./db";
@@ -10,6 +11,7 @@ export const intakeSchema = z.object({
   notes: z.array(z.object({
     title: z.string().min(1).max(160),
     eventDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().describe("Event date if known, otherwise null; do not substitute import date"),
+    excludedRanges: exclusionRanges.optional(),
     userInput: z.string().min(1).max(30000).describe("Relevant user-provided source material, stored separately from analysis"),
     analysis: z.string().min(1).max(30000).describe("Completed analysis in Markdown, including evidence categories, mechanisms, risks, evidence gaps and thesis impact"),
     relatedNotes: z.array(z.string().min(1).max(350)).max(30).describe("Exact existing vault-relative Markdown paths found by search, for company/theme/concept/thesis backlinks"),
@@ -23,7 +25,13 @@ function table() {
   return d;
 }
 export function enqueue(input: unknown) {
-  const payload = JSON.stringify(intakeSchema.parse(input));
+  const submitted = intakeSchema.parse(input);
+  const selected = {...submitted, notes: submitted.notes.map(({excludedRanges: ranges, ...note}) => ({
+    ...note, userInput: selectText(note.userInput, ranges),
+  }))};
+  assertResearchSelection(selected);
+  for (const note of submitted.notes) assertNoExcludedReferences(selected, note.userInput, note.excludedRanges);
+  const payload = JSON.stringify(selected);
   if (Buffer.byteLength(payload) > 300000) throw Error("Package exceeds 300 KB; split into smaller batches");
   const id = crypto.createHash("sha256").update(payload).digest("hex");
   const d = table();
@@ -40,6 +48,16 @@ export function enqueue(input: unknown) {
 }
 function summary(r: Row) {return {id:r.id,status:r.status,created:r.created,receipt:r.receipt ? JSON.parse(r.receipt) : null,meaning:r.status === "imported" ? "Receiver confirmed files; inspect receipt for cloud/desktop location. Obsidian Sync device arrival must still be verified" : "Queued only. Receiver has not yet written the notes; check status again"};}
 export function intakeStatus(id:string) {const r=table().prepare("SELECT * FROM intake_queue WHERE id=?").get(id) as Row|undefined; if(!r)throw Error("Unknown submission");return summary(r);}
-export function nextIntake() {const r=table().prepare("SELECT * FROM intake_queue WHERE status='queued' ORDER BY created LIMIT 1").get() as Row|undefined; return r?{id:r.id,payload:JSON.parse(r.payload),created:r.created}:null;}
+export function nextIntake() {
+  const r=table().prepare("SELECT * FROM intake_queue WHERE status='queued' ORDER BY created LIMIT 1").get() as Row|undefined;
+  if (!r) return null;
+  const payload = JSON.parse(r.payload);
+  try { assertResearchSelection(payload); }
+  catch {
+    acknowledge({id:r.id,status:"blocked",paths:[],message:"Research selection required before import."});
+    return null;
+  }
+  return {id:r.id,payload,created:r.created};
+}
 export const receiptSchema=z.object({id:z.string().regex(/^[a-f0-9]{64}$/),status:z.enum(["imported","blocked"]),paths:z.array(z.string().max(500)).max(25),message:z.string().max(1000)}).strict();
-export function acknowledge(input:unknown){const r=receiptSchema.parse(input);const d=table();const row=d.prepare("SELECT * FROM intake_queue WHERE id=?").get(r.id) as Row|undefined;if(!row)throw Error("Unknown submission");if(row.status!=="queued")return summary(row);d.prepare("UPDATE intake_queue SET status=?,receipt=? WHERE id=? AND status='queued'").run(r.status,JSON.stringify({...r,receivedAt:new Date().toISOString()}),r.id);return intakeStatus(r.id);}
+export function acknowledge(input:unknown){const r=receiptSchema.parse(input);assertResearchSelection(r);const d=table();const row=d.prepare("SELECT * FROM intake_queue WHERE id=?").get(r.id) as Row|undefined;if(!row)throw Error("Unknown submission");if(row.status!=="queued")return summary(row);d.prepare("UPDATE intake_queue SET status=?,receipt=? WHERE id=? AND status='queued'").run(r.status,JSON.stringify({...r,receivedAt:new Date().toISOString()}),r.id);return intakeStatus(r.id);}

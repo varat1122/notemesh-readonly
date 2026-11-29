@@ -1,3 +1,4 @@
+import { assertResearchSelection, isResearchPath } from "../research-minimization";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -198,6 +199,8 @@ export interface WriteOptions {
 }
 
 export function writeVaultFile(abs: string, content: string, opts: WriteOptions = {}): void {
+  const rel = path.relative(env.vaultDir, abs);
+  if(isResearchPath(rel)) assertResearchSelection([rel, content]);
   const bytes = Buffer.from(content, "utf8");
   assertHeadroom(bytes.length);
   const sync = opts.sync !== false;

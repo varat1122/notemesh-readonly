@@ -1,4 +1,5 @@
 import {beforeEach,afterEach,describe,it,expect,vi} from "vitest";
+import {createHash} from "node:crypto";
 import fs from "node:fs";import os from "node:os";import path from "node:path";
 let root:string,vault:string;
 const jpg=Buffer.concat([Buffer.from([0xff,0xd8,0xff,0xe0,0x00,0x10]),Buffer.from("synthetic screenshot bytes preserved exactly")]);
@@ -11,6 +12,7 @@ beforeEach(()=>{
  process.env.SAFE_EDIT_ENABLED="1";process.env.SAFE_EDIT_SINGLE_WRITER="1";vi.resetModules();
 });
 afterEach(()=>{
+ vi.unstubAllEnvs();
  fs.rmSync(root,{recursive:true,force:true});
  delete process.env.DATA_DIR;delete process.env.SAFE_EDIT_ENABLED;delete process.env.SAFE_EDIT_SINGLE_WRITER;
 });
@@ -42,6 +44,7 @@ describe("content-addressed, no-clobber original user attachment",()=>{
  });
  it("accepts a PDF input with exact original bytes, never claims text was extracted",async()=>{
   const {storeUserAttachment}=await import("./user-attachment-vault");
+  vi.stubEnv("IOS_PDF_RETAIN_ORIGINAL_SHA256",createHash("sha256").update(pdf).digest("hex"));
   const s=storeUserAttachment({base64:pdf.toString("base64"),contentType:"application/pdf"});
   expect(s.byteReadbackVerified).toBe(true);
   expect(s.path.endsWith(".pdf")).toBe(true);
@@ -75,4 +78,18 @@ describe("content-addressed, no-clobber original user attachment",()=>{
   expect(()=>storeUserAttachment({base64:jpg.toString("base64"),contentType:"image/jpeg"})).toThrow(/disabled/);
   expect(fs.readdirSync(vault)).toHaveLength(0);
  });
+});
+
+it("separates retention permission, bytes, readback and receipt for a redacted derivative",async()=>{
+  const {storeUserAttachment,inspectUserAttachment}=await import("./user-attachment-vault");
+  const contentType="application/pdf" as const, base64=pdf.toString("base64");
+  const digest=createHash("sha256").update(pdf).digest("hex");
+  expect(()=>storeUserAttachment({base64,contentType})).toThrow("PDF_RETENTION_NOT_AUTHORIZED");
+  expect(fs.readdirSync(vault)).toEqual([]);
+  vi.stubEnv("IOS_PDF_RETAIN_DERIVATIVE_SHA256",digest);
+  const r=storeUserAttachment({base64,contentType,representation:"redacted_derivative"});
+  expect(r).toMatchObject({sha256:digest,representation:"redacted_derivative",byteReadbackVerified:true});
+  expect(inspectUserAttachment({sha256:digest,contentType}).byteReadbackVerified).toBe(false);
+  expect(storeUserAttachment({base64,contentType,representation:"redacted_derivative"}).duplicate).toBe(true);
+  expect(()=>storeUserAttachment({base64,contentType})).toThrow("PDF_RETENTION_NOT_AUTHORIZED");
 });

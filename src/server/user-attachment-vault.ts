@@ -7,6 +7,7 @@
  * Call store via the dedicated Safe Edit OAuth server AND withPausedSync.
  * All filenames are derived from the byte hash, never an input filename.
  */
+import { assertPdfRetention, type PdfRepresentation } from "./pdf-retention";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -42,16 +43,17 @@ function decode(base64:string){
     throw Error("attachment_base64_invalid_or_too_large");
   return b;
 }
-function checkedPath(digest:string,mime:AttachmentType){
+function checkedPath(digest:string,mime:AttachmentType,representation:PdfRepresentation){
+  if(representation==="redacted_derivative" && mime!=="application/pdf") throw Error("derivative_requires_pdf");
   if(!validDigest(digest)||!allowed.has(mime))throw Error("invalid_attachment_identity");
-  const rel=base+"/"+digest+"."+ext[mime];
+  const rel=base+"/"+(representation==="redacted_derivative"?"Redacted/":"")+digest+"."+ext[mime];
   const abs=resolveNotePath(rel,{allowMissingExt:true});
   return {rel,abs,dir:path.dirname(abs)};
 }
-function ensureDirectory(){
+function ensureDirectory(representation:PdfRepresentation){
   // Folder names are constant and no user-controlled path component exists.
   // Reject symlinked parents at every level. Never write under a redirected path.
-  for(const rel of ["07_Sources","07_Sources/ChatGPT",base]){
+  for(const rel of ["07_Sources","07_Sources/ChatGPT",base,...(representation==="redacted_derivative"?[base+"/Redacted"]:[])]){
     const dir=resolveNotePath(rel,{allowMissingExt:true});
     if(!fs.existsSync(dir))fs.mkdirSync(dir,{mode:0o700});
     const st=fs.lstatSync(dir);
@@ -74,28 +76,29 @@ function readAndVerify(abs:string,digest:string):{byteLength:number;verified:boo
     return {byteLength:bytes.length,verified:sha(bytes)===digest};
   }finally{fs.closeSync(fd);}
 }
-export function inspectUserAttachment({sha256,contentType}:{sha256:string;contentType:AttachmentType}){
-  const {rel,abs}=checkedPath(sha256,contentType);
+export function inspectUserAttachment({sha256,contentType,representation="original"}:{sha256:string;contentType:AttachmentType;representation?:PdfRepresentation}){
+  const {rel,abs}=checkedPath(sha256,contentType,representation);
   const file=readAndVerify(abs,sha256);
   return {status:file.verified?"stored_and_readback_verified":"missing_or_hash_mismatch",
-    path:rel,sha256,contentType,byteLength:file.byteLength,
+    path:rel,sha256,contentType,representation,byteLength:file.byteLength,
     byteReadbackVerified:file.verified,publisherVerified:false,ocrVerified:false,
     claimVerified:false,remoteSyncVerified:false,mobileSyncVerified:false};
 }
-export function storeUserAttachment({base64,contentType}:{
-  base64:string;contentType:AttachmentType;
+export function storeUserAttachment({base64,contentType,representation="original"}:{
+  base64:string;contentType:AttachmentType;representation?:PdfRepresentation;
 }){
   assertEnabled();
   if(!allowed.has(contentType))throw Error("unsupported_attachment_content_type");
   const bytes=decode(base64);
   verifyFileType(bytes,contentType);
   const digest=sha(bytes);
-  ensureDirectory();
-  const {rel,abs,dir}=checkedPath(digest,contentType);
+  if(contentType==="application/pdf") assertPdfRetention(digest,representation);
+  const {rel,abs,dir}=checkedPath(digest,contentType,representation);
+  ensureDirectory(representation);
   const check=readAndVerify(abs,digest);
   if(check.byteLength){
     if(!check.verified)throw Error("attachment_existing_path_hash_conflict");
-    return {...inspectUserAttachment({sha256:digest,contentType}),duplicate:true};
+    return {...inspectUserAttachment({sha256:digest,contentType,representation}),duplicate:true};
   }
   assertHeadroom(bytes.length*2+64_000);
   const tmp=path.join(dir,digest+"."+crypto.randomBytes(12).toString("hex")+".tmp");
@@ -122,6 +125,6 @@ export function storeUserAttachment({base64,contentType}:{
     const dirFd=fs.openSync(dir,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);
     try{fs.fsyncSync(dirFd);}finally{fs.closeSync(dirFd);}
     recordLocalModification(rel);reindexPath(rel);
-    return {...inspectUserAttachment({sha256:digest,contentType}),duplicate:false};
+    return {...inspectUserAttachment({sha256:digest,contentType,representation}),duplicate:false};
   }finally{if(created)try{fs.unlinkSync(tmp);}catch{/* Temp may already have been removed. */}}
 }

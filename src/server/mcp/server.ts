@@ -3,6 +3,8 @@ import { z } from "zod";
 import { registerIntakeTools } from "./intake-tools";
 import { registerPriceTools } from "./price-tools";
 import { buildInvestmentContextPack, type Focus } from "../vault/investment-context";
+import { assertResearchSelection, exclusionRanges, ResearchSelectionError } from "../research-minimization";
+import { PDF_RESEARCH_PROFILE_ENV, PDF_RESEARCH_COMPONENT_STATES, PDF_PAGE_REVIEW_STATES, resolveResearchInputPolicy, assessDeclaredPdfReadingCoverage } from "../research-input-policy";
 import { auditVaultKnowledgeIndex } from "../vault/investment-knowledge-inventory";
 import { reviewInvestmentClaim, type Domain } from "../vault/investment-claim-review";
 import { planInvestmentWriteback, type WritebackInput } from "../vault/investment-writeback-router";
@@ -233,7 +235,7 @@ type ToolResult = { content: unknown[]; isError?: boolean };
 // native fs error carrying an absolute path and OS username) is logged
 // server-side and replaced with a generic message.
 function recover(e: unknown): ToolResult {
-  if (e instanceof VaultPathError) return err(e.message);
+  if (e instanceof VaultPathError || e instanceof ResearchSelectionError) return err(e.message);
   // A full volume is the one native error worth naming: the fix is the
   // operator's, and the generic message would send them to the logs to
   // find out. The write guard catches most of these first; this is for
@@ -361,7 +363,7 @@ export function createMcpServer(access: McpAccess, req: RequestInfo = {}): McpSe
     {
       title: "Build investment research context pack",
       annotations: READ,
-      description: "Read-only bounded investment retrieval across Obsidian. Prioritizes Current Thesis, Evidence Register, Company Evolution, issuer evidence, industry TAM and counter-evidence over repeated ChatGPT archives. Returns short path/line excerpts, missing evidence and honest coverage limits. Lexical only, not a semantic/full-vault guarantee. Never edits the Vault.",
+      description: "Read-only bounded investment retrieval across Obsidian. Prioritizes Current Thesis, Evidence Register, Company Evolution, issuer evidence, industry TAM and counter-evidence over repeated ChatGPT archives. Returns short path/line excerpts, missing evidence and honest coverage limits. Lexical only, not a semantic/full-vault guarantee. Also returns server-owned researchInputPolicy metadata. Never edits the Vault.",
       inputSchema: {
         question: z.string().min(3).max(1200).describe("Investment question to retrieve bounded, dated historical evidence for"),
         issuers: z.array(z.string().min(1).max(12)).max(6).optional().describe("Up to six company tickers or issuer identifiers; omit for industry or macro questions"),
@@ -375,7 +377,7 @@ export function createMcpServer(access: McpAccess, req: RequestInfo = {}): McpSe
       question:string;issuers?:string[];industry?:string;focus?:Focus;maxNotes?:number;maxChars?:number
     }) => {
       const pack = buildInvestmentContextPack({question,issuers,industry,focus,maxNotes,maxChars});
-      return json(withBoundary({...pack,items:fenceEach(pack.items,"excerpt")}));
+      return json(withBoundary({...pack,researchInputPolicy:resolveResearchInputPolicy(process.env[PDF_RESEARCH_PROFILE_ENV]),items:fenceEach(pack.items,"excerpt")}));
     }),
   );
   server.registerTool(
@@ -396,6 +398,7 @@ export function createMcpServer(access: McpAccess, req: RequestInfo = {}): McpSe
         publisher:z.string().max(160).nullable().optional().describe("Attributed source/publisher as reported, not proven"),
         eventDate:z.string().nullable().optional().describe("Explicit event date YYYY-MM-DD or null; not chat import date"),
         publicationDate:z.string().nullable().optional().describe("Original source publication date YYYY-MM-DD or null"),
+        excludedRanges:exclusionRanges.optional(),
         rawAttachmentPath:z.string().max(600).nullable().optional().describe("Existing Vault file path if known; unverified until attachment read/archive receipt"),
         rawAttachmentSha256:z.string().regex(/^[a-f0-9]{64}$/).nullable().optional().describe("Full-byte SHA-256 from store_user_attachment receipt; only verified by re-reading the matching Vault attachment"),
         rawAttachmentContentType:z.enum(["image/jpeg","image/png","image/webp","application/pdf"]).nullable().optional().describe("Content type paired with original user attachment SHA; must match stored content-addressed file"),
@@ -438,7 +441,7 @@ export function createMcpServer(access: McpAccess, req: RequestInfo = {}): McpSe
         focus:z.enum(["earnings","broker","tam","macro","thesis","general"]).optional().describe("Historical context relevance; does not verify issuer claims")
       }
     },
-    safe((args:WritebackInput)=>json(withBoundary(planInvestmentWriteback(args)))),
+    safe((args:WritebackInput)=>json(withBoundary({...planInvestmentWriteback(args),researchInputPolicy:resolveResearchInputPolicy(process.env[PDF_RESEARCH_PROFILE_ENV])}))),
   );
 
   server.registerTool(
@@ -480,21 +483,41 @@ export function createMcpServer(access: McpAccess, req: RequestInfo = {}): McpSe
 
   server.registerTool("plan_pdf_extraction_coverage",{
     title:"M5.7 PDF Extraction Coverage preflight (read-only)",annotations:READ,
-    description:"Read-only original-byte SHA readback and per-page text/table/figure/footnote coverage manifest. Flags missing pages and unextracted visuals; never pretends it performed PDF parsing/OCR, validates extracted text against pages, or saves any PDF/Review. Large PDF retention and complete cross-page extraction remain future work.",
+    description:"Read-only PDF coverage: original-byte SHA readback for archived extraction, or declared reading metadata without archive/text. Neither mode proves host reading or content truth. Flags missing pages and unextracted visuals; never pretends it performed PDF parsing/OCR, validates extracted text against pages, or saves any PDF/Review. Large PDF retention and complete cross-page extraction remain future work.",
     inputSchema:{
-      attachmentSha256:z.string().regex(/^[a-f0-9]{64}$/).describe("Existing archived original PDF byte digest, never a user-pasted text digest"),
+      attachmentSha256:z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Required for archived extraction mode; omit for declared reading metadata mode. Never a user-pasted text digest"),
+      readingManifest:z.array(z.object({
+        page:z.number().int().min(1),
+        pageReview:z.enum(PDF_PAGE_REVIEW_STATES),
+        text:z.enum(PDF_RESEARCH_COMPONENT_STATES),
+        tables:z.enum(PDF_RESEARCH_COMPONENT_STATES),
+        figures:z.enum(PDF_RESEARCH_COMPONENT_STATES),
+        footnotes:z.enum(PDF_RESEARCH_COMPONENT_STATES),
+        disclosures:z.enum(PDF_RESEARCH_COMPONENT_STATES),
+        assumptions:z.enum(PDF_RESEARCH_COMPONENT_STATES).optional()
+      }).strict()).max(2000).optional().describe("Caller-declared reading coverage metadata only. Set pages to [] and omit attachmentSha256; never sends report text or proves host reading"),
       pageCount:z.number().int().min(1).max(2000).describe("Actual original PDF page count from a separate inspected PDF source"),
       pages:z.array(z.object({page:z.number().int().min(1).describe("One-based original PDF page number"),
         text:z.string().max(12000).describe("Faithful extracted page text, may be empty for image-only page"),
         tables:z.enum(["extracted","present_unextracted","none_reported","unknown"]).describe("Caller-declared table extraction completeness, not verified"),
         figures:z.enum(["extracted","present_unextracted","none_reported","unknown"]).describe("Caller-declared figure/chart extraction completeness, not verified"),
         footnotes:z.enum(["extracted","present_unextracted","none_reported","unknown"]).describe("Caller-declared footnote extraction completeness, not verified")
-      })).max(2000).describe("Supplied per-page extractions; absent page numbers are reported as gaps"),
+      })).max(2000).describe("Supplied per-page extractions; use [] only with readingManifest metadata mode. Absent page numbers are reported as gaps"),
       extractionEngine:z.string().min(1).max(120).describe("OCR/extraction engine identifier with version if available"),
       extractionDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe("Date extraction was performed, YYYY-MM-DD"),
       documentLabel:z.string().min(1).max(200).describe("Original broker/report title or non-sensitive identifier")
     }
-  },safe((args)=>json(withBoundary(planPdfCoverageM57(args)))));
+  },safe((args)=>{
+    assertResearchSelection([args.documentLabel,args.extractionEngine]);
+    if(args.readingManifest!==undefined){
+      if(args.attachmentSha256!==undefined || args.pages.length!==0) throw new Error("PDF_DECLARED_MANIFEST_MUST_NOT_MIX_ARCHIVE_OR_TEXT");
+      const coverage=assessDeclaredPdfReadingCoverage({pageCount:args.pageCount,readingManifest:args.readingManifest,
+        inspectionMethod:args.extractionEngine,inspectionDate:args.extractionDate});
+      return json(withBoundary({...coverage,researchInputPolicy:resolveResearchInputPolicy(process.env[PDF_RESEARCH_PROFILE_ENV])}));
+    }
+    if(!args.attachmentSha256) throw new Error("M57_PDF_INVALID_ORIGINAL_DIGEST");
+    return json(withBoundary(planPdfCoverageM57({...args,attachmentSha256:args.attachmentSha256})));
+  }));
 
   server.registerTool(
     "review_investment_claim",
