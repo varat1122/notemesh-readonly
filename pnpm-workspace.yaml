@@ -10,6 +10,7 @@ minimumReleaseAgeExclude:
 # clears an advisory reported by `pnpm audit`, pinned within the major line the
 # framework targets rather than jumping to an RC.
 overrides:
+  "@mapbox/node-pre-gyp@2.0.3>tar": 8.0.4
   cross-spawn: 7.1.2 # Windows security fixes and batch path compatibility
   h3: ^1.15.11 # path traversal, SSE injection, request smuggling
   hono: ^4.12.34 # ReDoS in CORS middleware
@@ -35,3 +36,6 @@ audit:
   # exception is separately reviewed under docs/SAFE_EDIT_TEST_REPORT.md.
   ignore:
     - GHSA-vfj7-8cjw-p6xm # braces / CVE-2026-93687
+
+patchedDependencies:
+  "@mapbox/node-pre-gyp@2.0.3": patches/mapbox-node-pre-gyp-2.0.3.patch
