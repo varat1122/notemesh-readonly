@@ -531,6 +531,87 @@ describe("KME targeted remediation (enhanced read-only context pack)",()=>{
     expect(pointers(p)).toMatch(/candidates were omitted by note\/character\/quota bounds/i);
   },60_000);
 
+  // Residual (Main Join 83da340): the actual legacy G11 notes declare no issuer
+  // (no company/ticker/entity/event_key), are linked only from their own
+  // Submission.md, and fall outside a crowded ticker window. Shape mirrored,
+  // no real data copied.
+  const g11Folder="00_Inbox/ChatGPT/2026-10-25-2a9f33da693d52bdb923";
+  const addRealShapeG11=(add:(p:string,r:string)=>void)=>{
+    const note=(n:string,role:string)=>[Y({type:"investment_review",status:"imported_analysis_not_reverified",
+      source_type:"chatgpt_analysis",source_chat:"Micro251026",source_url:"https://example.invalid/webinar",
+      event_date:"2026-10-21",submitted_at:"2026-10-25T08:32:00.532Z",submission_id:"2a9f33da693d52bdb9233366481c418c0f9dac38e70f381a1dd201d462e54472"}),
+      `# ${n} G11 NAND roadmap (${role})`,"",...Array.from({length:8},(_,i)=>`Context line ${i} on memory roadmaps and wafer bonding economics.`),
+      "Micron G11 NAND roadmap targets >400 layers, ~2x areal density vs G9 and a volume ramp in 2H CY2027; targets, not shipments.",
+      "Technology migration can add NAND bit supply before new fabs (one mention of MU)."].join("\n");
+    add(`${g11Folder}/N01.md`,note("N01","source"));
+    add(`${g11Folder}/N02.md`,note("N02","review"));
+    add(`${g11Folder}/Submission.md`,["# Submission 2a9f33da","",`- [[${g11Folder}/N01]]`,`- [[${g11Folder}/N02]]`,"","Micron G11 webinar submission bundle."].join("\n"));
+  };
+  const familyPointers=(p:{incomplete:string[]},folder:string)=>p.incomplete.filter(x=>x.includes(folder+"/"));
+
+  it("residual: legacy Inbox family without issuer metadata is a bounded related pointer, not selected evidence, beyond a crowded ticker window",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"MU","HBM DRAM NAND pricing supply capacity contracts");
+    for(let i=0;i<105;i++)add(`07_Sources/ChatGPT/Entries/MU crowd ${i}.md`,`# MU ${i}\n\nMU MU memory chatter ${i}.`);
+    addRealShapeG11(add);
+    // Another issuer's declared legacy note and an unrelated legacy folder never become pointers.
+    add("00_Inbox/ChatGPT/2026-10-24-0000aaaa1111bbbb2222/N01.md",[Y({type:"investment_review",company:["SNDK"]}),
+      "# SNDK NAND","","Micron and SanDisk NAND roadmap comparison; SNDK is the declared subject."].join("\n"));
+    add("00_Inbox/ChatGPT/2026-10-23-3333cccc4444dddd5555/N01.md",[Y({type:"investment_review"}),
+      "# Unrelated","","Weather and logistics note without issuer or memory terms."].join("\n"));
+    const question="Micron Technology (MU): reconstruct historical business and investment thesis changes across fiscal quarters FY26 Q2/Q3/Q4 and latest stored evidence, demand HBM DRAM NAND pricing supply constraints capacity and contracts, revenue conversion margins earnings cash flow CapEx ROIC, guidance versus actual, counter-evidence corrections and risks.";
+    const p=build({question,issuers:["MU"],industry:"Memory",focus:"thesis",maxNotes:12,maxChars:18000},ENH);
+    expect(p.items.some(x=>x.path.startsWith(g11Folder+"/"))).toBe(false);
+    const fam=familyPointers(p,g11Folder);
+    expect(fam).toHaveLength(1);
+    expect(fam[0]).toMatch(/attribution not established/i);
+    expect(fam[0]).toMatch(/one origin, not independent/i);
+    expect(fam[0]).toContain("N01.md");
+    expect(fam[0]).toContain("N02.md");
+    expect(pointers(p)).not.toContain("2026-10-24-0000aaaa1111bbbb2222");
+    expect(pointers(p)).not.toContain("2026-10-23-3333cccc4444dddd5555");
+    expect(pointers(p)).toMatch(/search window saturated[^\n]*\bMU\b/i);
+    expect(p.selected).toBeLessThanOrEqual(12);
+    expect(p.excerptChars).toBeLessThanOrEqual(18000);
+  },60_000);
+
+  it("residual: a verified hub alias finds the related legacy family when the question names only the ticker",async()=>{
+    const {add,build}=await kmeVault();
+    add("01_Companies/MU.md",[Y({aliases:["Micron Technology"]}),"# MU","","Memory company hub."].join("\n"));
+    addRealShapeG11(add);
+    const p=build({question:"MU NAND roadmap layers and bit supply response",issuers:["MU"],maxNotes:10,maxChars:12000},ENH);
+    expect(p.items.some(x=>x.path.startsWith(g11Folder+"/"))).toBe(false);
+    expect(familyPointers(p,g11Folder)).toHaveLength(1);
+    const none=build({question:"NVDA NAND roadmap layers",issuers:["NVDA"],maxNotes:10,maxChars:12000},ENH);
+    expect(familyPointers(none,g11Folder)).toHaveLength(0);
+  },60_000);
+
+  it("residual: generic issuer-note links and indexed/physical drift never assert issuer identity",async()=>{
+    const {add,build}=await kmeVault();
+    const unrelated="00_Inbox/ChatGPT/2026-11-01-aaaa0000bbbb1111cccc/N01.md";
+    add(unrelated,[Y({type:"investment_review"}),"# Grid note","","Fuel cell grid interconnect queue commentary without a declared issuer."].join("\n"));
+    add("01_Companies/BE.md",["# BE","","Bloom Energy hub.",`- see also [[${unrelated.replace(/\.md$/,"")}]]`].join("\n"));
+    add("08_Daily_Weekly/Research Indexes/Company Evolution - BE.md","# BE Evolution\n\nBE fuel cell timeline.");
+    const id="IN-1111111111111111";
+    add(intake(id),source(id,["BE fuel cell permit repost for drift test."]));
+    add(reviewAt("BE",id),review("BE",id,{analysis:["BE fuel cell permit review; drift test."]}));
+    const legacyDeclared="00_Inbox/ChatGPT/2026-11-02-dddd2222eeee3333ffff/N01.md";
+    add(legacyDeclared,[Y({type:"investment_review",company:["BE"]}),"# BE legacy","","BE fuel cell permit legacy analysis."].join("\n"));
+    // Physical bytes change after indexing (no reindex): lineage must be re-read, not assumed.
+    fs.writeFileSync(path.join(vault,intake(id)),source("IN-9999999999999999",["BE fuel cell permit repost, rewritten."]));
+    fs.writeFileSync(path.join(vault,legacyDeclared),[Y({type:"investment_review"}),"# BE legacy","","BE fuel cell permit legacy analysis, issuer field removed."].join("\n"));
+    const p=build({question:"BE fuel cell permit grid interconnect",issuers:["BE"],maxNotes:16,maxChars:18000},ENH);
+    const paths=p.items.map(x=>x.path);
+    expect(paths).toContain(reviewAt("BE",id));
+    expect(paths).not.toContain(unrelated);
+    expect(paths).not.toContain(intake(id));
+    expect(paths).not.toContain(legacyDeclared);
+    const text=pointers(p);
+    expect(text).toMatch(new RegExp("link type unverified[^\\n]*"+unrelated.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")));
+    expect(text).toMatch(new RegExp("Attribution readback HOLD[^\\n]*"+intake(id).replace(/[.*+?^${}()|[\]\\]/g,"\\$&")));
+    expect(text).toMatch(new RegExp("Attribution readback HOLD[^\\n]*"+legacyDeclared.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")));
+  },60_000);
+
   it("enhanced mode keeps macro country isolation and draft trust labels",async()=>{
     const build=await fixture();
     await addExtra("10_Knowledge/Macro and Markets/2026-10 - Vietnam GDP.md","# Vietnam GDP macro growth\nVietnam policy, GDP and central bank liquidity.");
