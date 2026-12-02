@@ -163,7 +163,15 @@ function declaredIssuers(fm:Record<string,unknown>):string[]{
   if(typeof fm.event_key==="string"){const first=fm.event_key.split("|")[0].trim().toUpperCase();if(TICKER.test(first))out.push(first);}
   return [...new Set(out)];
 }
-interface Attribution { issuer:string; via:"canonical_review"|"review_source_link"|"linked_from_issuer_review"|"declared_metadata"; family:string }
+interface Attribution { issuer:string; via:"canonical_review"|"review_source_link"|"linked_from_issuer_review"|"declared_metadata"; family:string; from?:string }
+// A canonical Review contradicts its filename subject when it declares other
+// issuers, or lists company hubs that exclude the subject's own hub.
+function reviewConflict(fm:Record<string,unknown>,t:string):boolean{
+  const declared=declaredIssuers(fm);
+  if(declared.length&&!declared.includes(t))return true;
+  const hubs=Array.isArray(fm.company_hubs)?fm.company_hubs.filter((x):x is string=>typeof x==="string"):[];
+  return hubs.length>0&&!hubs.includes(`01_Companies/${t}.md`);
+}
 type Frontmatter=(path:string)=>Record<string,unknown>|null;
 function familyOf(path:string){return INTAKE_SOURCE.exec(path)?.[1]??ISSUER_REVIEW.exec(path)?.[2]??LEGACY_INBOX.exec(path)?.[1]??path;}
 // Bounded issuer evidence by structure, not lexical popularity: the issuer's
@@ -173,7 +181,7 @@ function familyOf(path:string){return INTAKE_SOURCE.exec(path)?.[1]??ISSUER_REVI
 // is never re-attributed by a link. Links from the issuer hub, timeline or a
 // primary note carry no relationship type: they are related pointers only.
 function discoverIssuerEvidence(issuers:string[],pool:Map<string,number>,fmOf:Frontmatter){
-  const attributed=new Map<string,Attribution>(),related=new Map<string,string>(),notes:string[]=[];
+  const attributed=new Map<string,Attribution>(),related=new Map<string,string>(),conflicted=new Set<string>(),notes:string[]=[];
   const subjectsFor=(id:string)=>(db().prepare("SELECT path FROM notes WHERE path GLOB ?")
     .all(`10_Knowledge/Company Research/Investment Review - * - ${id}.md`) as {path:string}[])
     .map(r=>ISSUER_REVIEW.exec(r.path)?.[1]).filter((x):x is string=>!!x);
@@ -184,7 +192,10 @@ function discoverIssuerEvidence(issuers:string[],pool:Map<string,number>,fmOf:Fr
     return declared.length>0&&!declared.includes(t);
   };
   const attribute=(path:string,a:Attribution,boost:number)=>{
-    if(!attributed.has(path))attributed.set(path,a);
+    // A Review's declared same-intake Source is the stronger relationship and
+    // replaces an earlier body-link attribution of the same Source.
+    const prior=attributed.get(path);
+    if(!prior||a.via==="review_source_link"&&prior.via==="linked_from_issuer_review")attributed.set(path,a);
     pool.set(path,Math.max(pool.get(path)||0,boost));
   };
   const inboxLinks=(from:string)=>(db().prepare(
@@ -200,6 +211,10 @@ function discoverIssuerEvidence(issuers:string[],pool:Map<string,number>,fmOf:Fr
       .all(prefix.length,prefix,DISCOVERY_LIMIT+1) as {path:string}[],"Issuer canonical Review",t).filter(p=>ISSUER_REVIEW.test(p));
     for(const review of reviews){
       const id=ISSUER_REVIEW.exec(review)![2];
+      if(reviewConflict(fmOf(review)??{},t)){
+        notes.push(`Issuer Review declares a different issuer than its filename subject ${t}: ${review}; not attributed, lineage not used.`);
+        conflicted.add(review);continue;
+      }
       attribute(review,{issuer:t,via:"canonical_review",family:id},30);
       const declared=fmOf(review)?.original_source_path;
       const sourceId=typeof declared==="string"?INTAKE_SOURCE.exec(declared)?.[1]:undefined;
@@ -209,11 +224,11 @@ function discoverIssuerEvidence(issuers:string[],pool:Map<string,number>,fmOf:Fr
       }
       if(typeof declared==="string"&&sourceId){
         if(fmOf(declared)===null)notes.push(`Linked Source not indexed: ${declared} (declared by ${review}).`);
-        else attribute(declared,{issuer:t,via:"review_source_link",family:id},20);
+        else attribute(declared,{issuer:t,via:"review_source_link",family:id,from:review},20);
       }
       for(const target of inboxLinks(review))
         if(target!==declared&&!attributed.has(target)&&!otherIssuerOnly(target,t))
-          attribute(target,{issuer:t,via:"linked_from_issuer_review",family:familyOf(target)},20);
+          attribute(target,{issuer:t,via:"linked_from_issuer_review",family:familyOf(target),from:review},20);
     }
     const primaryPrefix="08_Daily_Weekly/Research Indexes/Primary Evidence - "+t+" ";
     const issuerNotes=[`01_Companies/${t}.md`,`08_Daily_Weekly/Research Indexes/Company Evolution - ${t}.md`,
@@ -227,7 +242,7 @@ function discoverIssuerEvidence(issuers:string[],pool:Map<string,number>,fmOf:Fr
     for(const path of legacy)if(LEGACY_INBOX.test(path)&&declaredIssuers(fmOf(path)??{}).includes(t))
       attribute(path,{issuer:t,via:"declared_metadata",family:familyOf(path)},25);
   }
-  return {attributed,related,notes,otherIssuerOnly};
+  return {attributed,related,conflicted,notes,otherIssuerOnly};
 }
 // Issuer names only from explicit or curated sources: "Name (TICKER)" in the
 // caller's question, the issuer hub's indexed aliases/name fields, or a hub
@@ -257,7 +272,7 @@ const RELATED_LIMIT=40;
 // Bounded legacy Inbox search for an issuer: (explicit name OR ticker) AND any
 // material question term, scoped to 00_Inbox/ChatGPT/. Results are related
 // lexical candidates only, never issuer attribution or selected evidence.
-function relatedLegacyInbox(t:string,names:string[][],material:string[],failed:string[],notes:string[]):string[]{
+function relatedLegacyInbox(t:string,names:string[][],material:string[],failures:string[],notes:string[]):string[]{
   const q=(x:string)=>`"${x.replace(/"/g,'""')}"`;
   const subject=[...names.map(ts=>"("+ts.map(q).join(" AND ")+")"),q(t)].join(" OR ");
   const expr=material.length?`(${subject}) AND (${material.map(q).join(" OR ")})`:`(${subject})`;
@@ -267,7 +282,10 @@ function relatedLegacyInbox(t:string,names:string[][],material:string[],failed:s
       .all(expr,prefix.length,prefix,RELATED_LIMIT+1) as {path:string}[]).map(r=>r.path);
     if(rows.length>RELATED_LIMIT)notes.push(`Related legacy Inbox search reached its bound (${RELATED_LIMIT}) for ${t}; further related notes may exist.`);
     return rows.slice(0,RELATED_LIMIT).filter(p=>LEGACY_INBOX.test(p));
-  }catch{failed.push("legacy-inbox:"+t);return [];}
+  }catch{
+    failures.push(`Related legacy Inbox search failed for ${t} (operational failure, not a search with no matches); legacy Inbox coverage for ${t} is unknown.`);
+    return [];
+  }
 }
 // Distinct query-term matches in the indexed text of each candidate. Bounded
 // (<=24 FTS queries over <=~100 known paths); never a semantic judgement.
@@ -293,13 +311,17 @@ interface Excerpt { excerpt:string; line:number; truncated:boolean; counterEvide
 // discounted), reserves room for a real counter-evidence section, and sets
 // counterEvidenceExcerptIncluded only when its heading AND a body line are
 // fully visible. A note body that fits is returned whole.
-function substantiveExcerpt(raw:string,search:string[],max:number):Excerpt&{counter:"none"|"included"|"not_visible"|"empty";counterLine:number}{
+function substantiveExcerpt(raw:string,search:string[],max:number):Excerpt&{counter:"none"|"included"|"not_visible"|"empty"|"links_only";counterLine:number}{
   const lines=raw.split(/\r?\n/);
   const parsed=splitFrontmatter(raw);
   const bodyStart=parsed.fmOffset>0&&lines.slice(parsed.fmOffset).some(s=>/[\p{L}\p{N}]/u.test(s))?parsed.fmOffset:0;
   const end=Math.min(lines.length,bodyStart+1200);
   const isHeading=(i:number)=>/^\s{0,3}#{1,6}\s/.test(lines[i]);
   const isContent=(i:number)=>!isHeading(i)&&/[\p{L}\p{N}]/u.test(lines[i]);
+  // Counter-evidence counts only substantive text: a wiki link, Markdown link
+  // or bare URL is a pointer, not visible counter-evidence.
+  const isSubstantive=(i:number)=>isContent(i)&&
+    (lines[i].replace(/\[\[[^\]]*\]\]|\[[^\]]*\]\([^)]*\)|https?:\/\/\S+/g," ").match(/[\p{L}\p{N}]/gu)||[]).length>=8;
   const sections:{start:number;end:number;score:number;counter:boolean}[]=[];
   for(let s=bodyStart,i=bodyStart+1;i<=end;i++){
     if(i<end&&!isHeading(i))continue;
@@ -315,7 +337,8 @@ function substantiveExcerpt(raw:string,search:string[],max:number):Excerpt&{coun
     }
     s=i;
   }
-  const counterSection=sections.find(x=>x.counter&&lines.slice(x.start+1,x.end).some((_,k)=>isContent(x.start+1+k)))??sections.find(x=>x.counter);
+  const sectionHas=(x:{start:number;end:number},test:(i:number)=>boolean)=>lines.slice(x.start+1,x.end).some((_,k)=>test(x.start+1+k));
+  const counterSection=sections.find(x=>x.counter&&sectionHas(x,isSubstantive))??sections.find(x=>x.counter&&sectionHas(x,isContent))??sections.find(x=>x.counter);
   const chosen=new Set<number>();
   let part:{i:number;n:number}|null=null;
   const render=()=>{
@@ -353,11 +376,13 @@ function substantiveExcerpt(raw:string,search:string[],max:number):Excerpt&{coun
   }
   const excerpt=render().slice(0,max);
   const content=[...Array(end-bodyStart).keys()].map(k=>k+bodyStart).filter(isContent);
-  let counter:"none"|"included"|"not_visible"|"empty"="none",counterLine=-1;
+  let counter:"none"|"included"|"not_visible"|"empty"|"links_only"="none",counterLine=-1;
   if(counterSection){
     counterLine=counterSection.start+1;
     const body=content.filter(i=>i>counterSection.start&&i<counterSection.end);
-    counter=!body.length?"empty":chosen.has(counterSection.start)&&body.some(i=>chosen.has(i))?"included":"not_visible";
+    const substantive=body.filter(isSubstantive);
+    counter=!body.length?"empty":!substantive.length?"links_only":
+      chosen.has(counterSection.start)&&substantive.some(i=>chosen.has(i))?"included":"not_visible";
   }
   const clipped=part as {i:number;n:number}|null; // assigned inside add()
   const first=Math.min(...chosen,clipped?.i??Infinity);
@@ -496,6 +521,9 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
           const t=declaredIssuers(fmOf(h.path)??{}).find(x=>issuers.includes(x));
           if(t){kme.attributed.set(h.path,{issuer:t,via:"declared_metadata",family:familyOf(h.path)});pool.set(h.path,0);}
         }
+        // Enhanced: a Review that contradicts its own filename subject is not
+        // re-admitted through ordinary lexical discovery either.
+        if(kme?.conflicted.has(h.path))continue;
         const role=roleOf(h.path);
         const scopedIssuerNames=namedIssuers(h.path);
         if(issuers.length && scopedIssuerNames.length &&
@@ -593,6 +621,30 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
   let pending=reserved.size;
   const reservedFamilies=new Map([...reserved].map(p=>[kme?.attributed.get(p)?.family??p,p] as const));
   const readFailed:string[]=[],counterNotes:string[]=[],familyNotes:string[]=[],dynamicWarnings:string[]=[],lineageHolds:string[]=[];
+  const heldPaths=new Set<string>(),lateFailures:string[]=[];
+  // A lineage-attributed Source is admitted only while its CURRENT linking
+  // Review reads back, keeps its filename issuer and still carries the
+  // specific relationship (declared same-intake Source or wiki link).
+  const reviewState=new Map<string,{raw:string|null;reason:string|null}>();
+  const linkHold=(a:Attribution,target:string):string|null=>{
+    const from=a.from!;
+    let state=reviewState.get(from);
+    if(!state){
+      if(heldPaths.has(from)||readFailed.includes(from))state={raw:null,reason:"failed readback"};
+      else try{
+        const raw=readNote(from).content,fm=splitFrontmatter(raw).data as Record<string,unknown>;
+        state=JSON.stringify(fm)!==JSON.stringify(fmOf(from)??{})?{raw:null,reason:"has indexed/physical metadata mismatch"}:
+          reviewConflict(fm,a.issuer)?{raw:null,reason:"declares a different issuer"}:{raw,reason:null};
+      }catch{state={raw:null,reason:"is unreadable"};}
+      reviewState.set(from,state);
+    }
+    if(state.reason)return `linking Review ${from} ${state.reason}`;
+    if(a.via==="review_source_link")
+      return (splitFrontmatter(state.raw!).data as Record<string,unknown>).original_source_path===target?null:`linking Review ${from} no longer declares this Source`;
+    const stem=target.replace(/\.md$/,""),base=stem.split("/").pop();
+    return [...state.raw!.matchAll(/\[\[([^\]|#]+)/g)].some(m=>{const l=m[1].trim().replace(/\.md$/,"");return l===stem||l===base;})?
+      null:`linking Review ${from} no longer links this Source`;
+  };
   const familySelected=new Map<string,string[]>();
   for (const row of rank) {
     const isReserved=reserved.has(row.path);
@@ -619,8 +671,10 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
         const physical=splitFrontmatter(raw).data as Record<string,unknown>;
         const hold=JSON.stringify(physical)!==JSON.stringify(fmOf(row.path)??{})?"indexed/physical metadata mismatch":
           typeof physical.intake_id==="string"&&attribution.family.startsWith("IN-")&&physical.intake_id!==attribution.family?"intake id differs from path lineage":
-          attribution.via==="declared_metadata"&&!declaredIssuers(physical).includes(attribution.issuer)?"declared issuer no longer present":null;
-        if(hold){lineageHolds.push(`Attribution readback HOLD (${hold}; not selected, issuer identity not asserted): ${row.path}`);if(isReserved)pending--;continue;}
+          attribution.via==="declared_metadata"&&!declaredIssuers(physical).includes(attribution.issuer)?"declared issuer no longer present":
+          attribution.via==="canonical_review"&&reviewConflict(physical,attribution.issuer)?"declares a different issuer than its filename subject":
+          attribution.from?linkHold(attribution,row.path):null;
+        if(hold){heldPaths.add(row.path);lineageHolds.push(`Attribution readback HOLD (${hold}; not selected, issuer identity not asserted): ${row.path}`);if(isReserved)pending--;continue;}
       }
       let excerpt:Excerpt;
       if(enhanced){
@@ -628,6 +682,7 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
         const {counter,counterLine,...visible}=substantiveExcerpt(raw,excerptTerms,cap);
         if(counter==="not_visible")counterNotes.push(`Counter-evidence/risk section present but not fully visible in the bounded excerpt; read full note: ${row.path} (source line ${counterLine})`);
         if(counter==="empty")counterNotes.push(`Counter-evidence/risk heading has no body text (not counted as included): ${row.path} (source line ${counterLine})`);
+        if(counter==="links_only")counterNotes.push(`Counter-evidence/risk section contains only links, no substantive text (coverage incomplete; follow the linked notes): ${row.path} (source line ${counterLine})`);
         excerpt=visible;
       }else excerpt=selectedLines(raw,searchTerms,Math.min(2000,remaining),row.role);
       if(!excerpt.excerpt.trim()){if(isReserved)pending--;continue;}
@@ -654,19 +709,20 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
     if(!items.some(x=>hasDeclaredMacroPrimary(x.path)))
       incomplete.push("No source-declared primary macro/statistical evidence selected; verify the official data release before analysis.");
   }
-  if(failed.length)incomplete.push("Search failed on terms: "+failed.join(", "));
+  if(!enhanced&&failed.length)incomplete.push("Search failed on terms: "+failed.join(", "));
   if(enhanced){
     const selected=new Set(items.map(x=>x.path));
     const pointerNotes:string[]=[],relatedNotes:string[]=[];
     if(kme){
-      for(const p of reserved)if(!selected.has(p)&&!readFailed.includes(p))pointerNotes.push(`Issuer-attributed evidence not selected within bounds (read full note): ${p}`);
-      for(const p of overflow)if(!selected.has(p))pointerNotes.push(`Further issuer-attributed evidence not selected within bounds (read full note): ${p}`);
-      for(const [family,members] of familySelected){
+      const unread=(p:string)=>!selected.has(p)&&!heldPaths.has(p)&&!readFailed.includes(p);
+      for(const p of reserved)if(unread(p))pointerNotes.push(`Indexed issuer evidence not selected within bounds (not read; lineage unconfirmed until the full note is read): ${p}`);
+      for(const p of overflow)if(unread(p))pointerNotes.push(`Further indexed issuer evidence not selected within bounds (not read; lineage unconfirmed until the full note is read): ${p}`);
+      for(const [family,members] of familySelected)
         if(members.length>1)dynamicWarnings.push(`Same source family ${family}: ${members.join(" + ")}. One origin; a Review is AI analysis of its Source, not independent corroboration.`);
-        if(members.some(p=>ISSUER_REVIEW.test(p)))for(const [p,a] of kme.attributed)
-          if(a.family===family&&INTAKE_SOURCE.test(p)&&!selected.has(p))
-            pointerNotes.push(`Linked Source not selected (same intake ${family} as the selected Review; read for the original text): ${p}`);
-      }
+      // Only a selected (read-back) Review vouches for its declared same-intake Source.
+      for(const [p,a] of kme.attributed)
+        if(a.via==="review_source_link"&&a.from&&selected.has(a.from)&&unread(p))
+          pointerNotes.push(`Linked Source declared by the selected Review ${a.from} (same intake ${a.family}; Source not read; read for the original text): ${p}`);
       const unattributed=(p:string)=>!kme.attributed.has(p)&&!selected.has(p)&&!issuers.every(t=>kme.otherIssuerOnly(p,t));
       const lexical=[...issuerPaths].filter(p=>p.startsWith("00_Inbox/")&&!LEGACY_INBOX.test(p)&&unattributed(p)).slice(0,3);
       for(const p of lexical)pointerNotes.push(`Inbox issuer-term match, issuer attribution not established (no declared issuer, issuer Review or issuer-note link; not selected as evidence; verify before use): ${p}`);
@@ -681,7 +737,7 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
       for(const t of issuers){
         const names=issuerNames(t,question,fmOf);
         const nameTokens=new Set(names.flat());
-        for(const p of relatedLegacyInbox(t,names,material.filter(x=>!nameTokens.has(x)),failed,kme.notes))
+        for(const p of relatedLegacyInbox(t,names,material.filter(x=>!nameTokens.has(x)),lateFailures,kme.notes))
           note(p,names.length?"issuer name/topic":"ticker/topic");
       }
       const covered=new Set([...kme.attributed.keys(),...selected].map(familyOf));
@@ -694,18 +750,25 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
         f.score=Math.max(f.score,relevance.get(p)||0);how.forEach(x=>f.how.add(x));families.set(family,f);
       }
       for(const [family,f] of [...families].sort((a,b)=>b[1].score-a[1].score||a[0].localeCompare(b[0])).slice(0,3)){
-        const members=(db().prepare("SELECT path FROM notes WHERE substr(path,1,?)=? ORDER BY path LIMIT 8").all(family.length+1,family+"/") as {path:string}[]).map(r=>r.path);
+        const all=(db().prepare("SELECT path FROM notes WHERE substr(path,1,?)=? ORDER BY path LIMIT 8").all(family.length+1,family+"/") as {path:string}[]).map(r=>r.path);
+        // A member that declares only other issuers is not part of this match:
+        // neither its name nor its chronology is presented under the requested issuer.
+        const members=all.filter(m=>{const d=declaredIssuers(fmOf(m)??{});return !d.length||d.some(t=>issuers.includes(t));});
+        const excluded=all.length-members.length;
         const dates=[...new Set(members.map(m=>dateOf((fmOf(m)??{}).event_date)).filter((d):d is string=>!!d))];
-        relatedNotes.push(`Related legacy Inbox submission family ${family}/ (${members.map(m=>m.slice(family.length+1)).join(", ")}): ${[...f.how].join(" + ")} lexical match only — issuer attribution not established; one origin, not independent; not selected as evidence; matched ${f.score} question term(s); declared event_date: ${dates.join(", ")||"unknown"}.`);
+        relatedNotes.push(`Related legacy Inbox submission family ${family}/ (${members.map(m=>m.slice(family.length+1)).join(", ")}): ${[...f.how].join(" + ")} lexical match only — issuer attribution not established; one origin, not independent; not selected as evidence; matched ${f.score} question term(s); declared event_date: ${dates.join(", ")||"unknown"}${excluded?`; ${excluded} member(s) declaring another issuer excluded from this pointer`:""}.`);
       }
     }
     const questionTerms=new Set((question.match(/[\p{L}\p{N}][\p{L}\p{N}_.-]{1,35}/gu)||[]).map(x=>x.toUpperCase()));
-    if(questionTerms.size>10)incomplete.push(`Only the first 10 question terms were searched lexically (${questionTerms.size} distinct); further terms only rank already discovered issuer evidence.`);
+    if(questionTerms.size>10)incomplete.push(`Ordinary lexical discovery searched only the first 10 question terms (${questionTerms.size} distinct); up to 24 material terms are used only to rank issuer evidence and for the bounded related legacy Inbox search.`);
     if(saturated.length)incomplete.push(`Lexical search window saturated (top-N hits returned) for: ${[...new Set(saturated)].slice(0,8).join(", ")}; unobserved candidates may exist and few or zero selected results do not establish absence.`);
     if(kme)incomplete.push(...kme.notes.slice(0,8));
     if(readFailed.length)incomplete.push(`Read failed (operational failure, not a bounded omission): ${readFailed.slice(0,8).join("; ")}`);
     if(omitted.length>15)incomplete.push(`${omitted.length} candidates were omitted by note/character/quota bounds; omitted lists the first 15.`);
     incomplete.push(...pointerNotes.slice(0,8),...relatedNotes.slice(0,6),...familyNotes.slice(0,4),...lineageHolds.slice(0,6),...counterNotes.slice(0,6));
+    // Reported after every query has run, so late discovery/scoring failures are never lost.
+    incomplete.push(...lateFailures.slice(0,6));
+    if(failed.length)incomplete.push("Search failed on terms: "+[...new Set(failed)].slice(0,12).join(", "));
   }
   return {
     status:"retrieval_only_not_verified",question,issuers,focus,industry:req.industry?.slice(0,140)||null,

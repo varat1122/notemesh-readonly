@@ -612,6 +612,91 @@ describe("KME targeted remediation (enhanced read-only context pack)",()=>{
     expect(text).toMatch(new RegExp("Attribution readback HOLD[^\\n]*"+legacyDeclared.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")));
   },60_000);
 
+  // Independent review findings on 6f5ed9a (P1 + three P2).
+  const escapeRe=(x:string)=>x.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  it("review P1: lineage is re-read from the CURRENT linking Review; vanished, unlinked or conflicting Reviews never vouch for a Source",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"AMD","data center guidance");
+    const q3="IN-4769C4CCBA852F4C",cf="IN-CF53DB5F533F3497";
+    add(intake(q3),source(q3,["AMD Q3 2026 data center guidance reconstructed corpus."]));
+    add(intake(cf),source(cf,["AMD conference reiterated guidance."]));
+    const linking={event:"2026-12-01",analysis:["AMD data center guidance confirmation review."],links:["01_Companies/AMD",intake(q3).replace(/\.md$/,"")]};
+    add(reviewAt("AMD",cf),review("AMD",cf,linking));
+    const gone="IN-2222222222222222";
+    add(intake(gone),source(gone,["AMD data center guidance repost whose Review later vanished."]));
+    add(reviewAt("AMD",gone),review("AMD",gone,{analysis:["AMD data center guidance review that will be deleted."]}));
+    const wrong="IN-3333333333333333";
+    add(intake(wrong),source(wrong,["NVDA data center guidance repost mentioning AMD."]));
+    add(reviewAt("AMD",wrong),review("AMD",wrong,{hubs:["01_Companies/NVDA.md"],analysis:["AMD-named file whose declared hub is NVDA; data center guidance."]}));
+    // After indexing: the linking Review keeps identical metadata but drops the
+    // historical link; another Review vanishes. Index and Sources are unchanged.
+    fs.writeFileSync(path.join(vault,reviewAt("AMD",cf)),review("AMD",cf,{...linking,links:["01_Companies/AMD"]}));
+    fs.rmSync(path.join(vault,reviewAt("AMD",gone)));
+    const p=build({question:"AMD Q3 2026 data center guidance review",issuers:["AMD"],maxNotes:16,maxChars:18000},ENH);
+    const paths=p.items.map(x=>x.path),text=pointers(p);
+    expect(paths).toContain(reviewAt("AMD",cf));
+    for(const x of [intake(q3),intake(gone),reviewAt("AMD",wrong),intake(wrong)])expect(paths).not.toContain(x);
+    expect(text).toMatch(new RegExp("Attribution readback HOLD \\(linking Review [^\\n]*no longer links this Source[^\\n]*"+escapeRe(intake(q3))));
+    expect(text).toMatch(new RegExp("Attribution readback HOLD \\(linking Review [^\\n]*"+escapeRe(intake(gone))));
+    expect(text).toMatch(new RegExp("declares a different issuer than its filename subject AMD: "+escapeRe(reviewAt("AMD",wrong))));
+    for(const line of p.incomplete.filter(x=>/Linked Source|Indexed issuer evidence|Further indexed issuer evidence/.test(x)))
+      for(const x of [intake(q3),intake(gone),reviewAt("AMD",wrong),intake(wrong)])expect(line).not.toContain(x);
+  },60_000);
+
+  it("review P2: late residual search and term-scoring failures are reported, distinct from no matches",async()=>{
+    const {add,build}=await kmeVault();
+    addRealShapeG11(add);
+    const {db}=await import("../db");
+    const proto=Object.getPrototypeOf(db()) as {prepare:(sql:string)=>unknown};
+    const original=proto.prepare;
+    proto.prepare=function(this:unknown,sql:string){
+      if(/ORDER BY rank LIMIT|notes\.path IN \(/.test(sql))throw new Error("injected FTS failure");
+      return original.call(this,sql);
+    };
+    let p:ReturnType<typeof build>;
+    try{
+      p=build({question:"Micron Technology (MU): NAND roadmap layers bit supply response capacity pricing contracts margins cash flow guidance risks",
+        issuers:["MU"],maxNotes:10,maxChars:12000},ENH);
+    }finally{proto.prepare=original;}
+    const text=pointers(p);
+    expect(text).toMatch(/Related legacy Inbox search failed for MU \(operational failure, not a search with no matches\)/);
+    expect(text).toMatch(/Search failed on terms:[^\n]*relevance/);
+    expect(text).toMatch(/Ordinary lexical discovery searched only the first 10 question terms[^\n]*up to 24 material terms/);
+    // The failed name/topic search contributes nothing; a family pointer may
+    // still come from the (successful) ticker window, and must say so.
+    for(const line of familyPointers(p,g11Folder))expect(line).toMatch(/: ticker term lexical match only/);
+  },60_000);
+
+  it("review P2: a family pointer never lists a member, or its date, that declares another issuer",async()=>{
+    const {add,build}=await kmeVault();
+    addRealShapeG11(add);
+    add(`${g11Folder}/N03.md`,[Y({type:"investment_review",company:["SNDK"],event_date:"2026-09-01"}),
+      "# SNDK NAND note","","Micron and SanDisk NAND roadmap comparison; SNDK is the declared subject."].join("\n"));
+    const p=build({question:"Micron Technology (MU): NAND roadmap layers and bit supply response",issuers:["MU"],maxNotes:10,maxChars:12000},ENH);
+    const fam=familyPointers(p,g11Folder);
+    expect(fam).toHaveLength(1);
+    expect(fam[0]).toContain("N01.md");
+    expect(fam[0]).not.toContain("N03.md");
+    expect(fam[0]).not.toContain("2026-09-01");
+    expect(fam[0]).toMatch(/1 member\(s\) declaring another issuer excluded/);
+    expect(p.items.some(x=>x.path.startsWith(g11Folder+"/"))).toBe(false);
+  },60_000);
+
+  it("review P2: a link-only risk section never sets counterEvidenceExcerptIncluded",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"BE","fuel cell permit");
+    const id="IN-4444444444444444";
+    add(intake(id),source(id,["BE fuel cell permit repost."]));
+    add(reviewAt("BE",id),review("BE",id,{analysis:["BE fuel cell permit analysis with a pointer-only risk section."],
+      counter:["- [[10_Knowledge/Company Research/BE bear case]]","https://example.invalid/bear-case"]}));
+    const p=build({question:"BE fuel cell permit risk",issuers:["BE"],maxNotes:10,maxChars:12000},ENH);
+    const r=p.items.find(x=>x.path===reviewAt("BE",id));
+    expect(r).toBeDefined();
+    expect(r!.excerpt).toContain("BE bear case");
+    expect(r!.counterEvidenceExcerptIncluded).toBe(false);
+    expect(pointers(p)).toMatch(new RegExp("contains only links[^\\n]*"+escapeRe(reviewAt("BE",id))));
+  },60_000);
+
   it("enhanced mode keeps macro country isolation and draft trust labels",async()=>{
     const build=await fixture();
     await addExtra("10_Knowledge/Macro and Markets/2026-10 - Vietnam GDP.md","# Vietnam GDP macro growth\nVietnam policy, GDP and central bank liquidity.");
