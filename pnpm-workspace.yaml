@@ -10,6 +10,7 @@ minimumReleaseAgeExclude:
 # clears an advisory reported by `pnpm audit`, pinned within the major line the
 # framework targets rather than jumping to an RC.
 overrides:
+  cross-spawn: 7.1.2 # Windows security fixes and batch path compatibility
   h3: ^1.15.11 # path traversal, SSE injection, request smuggling
   hono: ^4.12.34 # ReDoS in CORS middleware
   fast-uri: ^3.1.6 # host confusion via backslash; 3.1.6 also clears the four 2026 URI-parsing advisories (#62)
