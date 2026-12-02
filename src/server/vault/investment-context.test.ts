@@ -278,3 +278,272 @@ describe("bounded canonical Timeline → Industry retrieval",()=>{
     expect(pack.items.map(x=>x.path)).not.toContain("02_Industries_Themes/AI Infrastructure.md");
   });
 });
+
+
+// KME targeted remediation (IOS-ORCH-RI-001). Minimal sanitized fixtures that
+// mirror the observed MU/BE/AMD/AMZN omissions: canonical Source/Review shapes
+// follow the canonical writeback renderer; no private corpus is used. The
+// enhanced read-only mode is opt-in; internal planners keep legacy selection.
+describe("KME targeted remediation (enhanced read-only context pack)",()=>{
+  const ENH={coverage:"enhanced"} as const;
+  const Y=(o:Record<string,unknown>)=>["---",...Object.entries(o).map(([k,v])=>`${k}: ${JSON.stringify(v)}`),"---"].join("\n");
+  const intake=(id:string)=>`00_Inbox/ChatGPT/Investment Intake - ${id}.md`;
+  const reviewAt=(t:string,id:string)=>`10_Knowledge/Company Research/Investment Review - ${t} - ${id}.md`;
+  const source=(id:string,text:string[])=>[Y({type:"investment_source_intake",source_type:"user_supplied",
+    verification:"not_reverified",status:"user_input_not_publisher_verified",intake_id:id,source_url:null,
+    event_date:null,published_at:null}),"",`# Attributed User Source — ${id}`,"",`Source token: InvestmentIntake${id.slice(3)}`,"",
+    "## Selected user-supplied investment text (original language)","","~~~text",...text,"~~~","","## Evidence boundary","",
+    "The submitted text and attribution are preserved, but issuer/broker authenticity and claim truth were not independently verified by this receipt.",""].join("\n");
+  const review=(t:string,id:string,o:{event?:string|null;analysis:string[];counter?:string[];links?:string[];sourcePath?:string;hubs?:string[]})=>[
+    Y({type:"investment_research_review",source_type:"chatgpt_analysis",verification:"not_reverified",
+      status:"analyst_review_not_user_endorsed",intake_id:id,event_date:o.event??null,published_at:null,review_scope:"company",
+      company_hubs:o.hubs??[`01_Companies/${t}.md`],original_source_path:o.sourcePath??intake(id)}),"",
+    `# Investment Review — ${t} — ${id}`,"",`Source token: InvestmentIntake${id.slice(3)}`,"","## Source provenance","",
+    `- Selected source record: [[${(o.sourcePath??intake(id)).replace(/\.md$/,"")}]]`,
+    "- Original publication/source authentication: not verified by this workflow",
+    `- Event date: ${o.event??"unknown"}; publication date: unknown`,"",
+    "## Research analysis (AI interpretation; not approved Thesis)","",...o.analysis,"",
+    ...(o.counter?["## Counter-evidence / ความเสี่ยง","",...o.counter,""]:[]),
+    "## Canonical knowledge links","",...(o.links??[`01_Companies/${t}`]).map(l=>`- [[${l}]]`),"",
+    "## Ingestion safety","","- Linked companies are not independent new events or verified customer/supplier relationships.",""].join("\n");
+  // Long navigation pages: realistic index/master notes that consume budget.
+  const navigation=(title:string,t:string,words:string,n=14)=>[`# ${title}`,"",...Array.from({length:n},(_,i)=>
+    `- 2026-${String(1+i%9).padStart(2,"0")}-1${i%9} [[10_Knowledge/Company Research/Pointer ${t} ${i}]] ${t} ${words} historical navigation pointer ${i}; see linked note for content, not evidence itself.`)].join("\n");
+  async function kmeVault(){
+    const {reindexPath}=await import("./indexer");
+    const add=(p:string,raw:string)=>{const abs=path.join(vault,p);fs.mkdirSync(path.dirname(abs),{recursive:true});fs.writeFileSync(abs,raw);reindexPath(p);};
+    add("10_Knowledge/Research Methods/Investment OS - Evidence and Update Rules.md",
+      navigation("Evidence and Update Rules","rules","source chronology trust duplicate family",10));
+    add("08_Daily_Weekly/Research Indexes/00_Investment_Evolution_Master.md",
+      navigation("Investment Evolution Master","master","company timeline valuation methodology",14));
+    const {buildInvestmentContextPack}=await import("./investment-context");
+    return {add,build:buildInvestmentContextPack};
+  }
+  const issuerNavigation=(add:(p:string,r:string)=>void,t:string,words:string)=>{
+    add(`01_Companies/${t}.md`,navigation(t,t,words,12));
+    add(`08_Daily_Weekly/Research Indexes/Company Evolution - ${t}.md`,navigation(`${t} Evolution`,t,words,12));
+    add(`08_Daily_Weekly/Research Indexes/Company - ${t}.md`,navigation(`Company - ${t}`,t,words,16));
+    add(`10_Knowledge/Indexes/Company - ${t}.md`,navigation(`Company - ${t} (older)`,t,words,16));
+  };
+  const pointers=(p:{incomplete:string[]})=>p.incomplete.join("\n");
+
+  it("BE: a new issuer canonical Review is not displaced by navigation; its Source is selected or an actionable pointer",async()=>{
+    const {add,build}=await kmeVault();
+    const words="Bloom Energy SpaceX fuel cell permit GW order backlog";
+    issuerNavigation(add,"BE",words);
+    add("08_Daily_Weekly/Research Indexes/Primary Evidence - BE FY26Q3 2026-11-06.md",[Y({verification:"verified_against_primary",
+      event_date:"2026-11-06",published_at:"2026-11-06"}),"# BE FY26Q3 results","","| Metric | Value |","|---|---|","| Revenue | $0.52bn |",
+      "| Product backlog | not disclosed |","",navigation("Related","BE",words,6)].join("\n"));
+    add("10_Knowledge/Company Research/2026-08-15 - BE - SpaceX permit chatter.md",[Y({company:["BE"],verification:"not_reverified"}),
+      "# Old BE SpaceX permit chatter","","Historic social chatter about BE SpaceX permit, no primary record."].join("\n"));
+    const id="IN-91F61BA7362DE321";
+    add(intake(id),source(id,["Repost: SpaceX filed a proposed 4.3 GW fuel cell permit naming Bloom Energy (BE) at a data center site."]));
+    add(reviewAt("BE",id),review("BE",id,{event:"2026-12-01",
+      analysis:["BE Bloom Energy SpaceX 4.3 GW fuel cell permit: material if converted to orders; permit size implies large potential GW backlog.",
+        "Order conversion timing, pricing and margin are unknown; Source is a user social repost, not a primary permit record."],
+      counter:["A proposed permit is not a firm order: no signed contract, delivery schedule or revenue recognition is evidenced."]}));
+    const p=build({question:"BE Bloom Energy SpaceX 4.3 GW fuel cell proposed permit versus firm order backlog",issuers:["BE"],maxNotes:8,maxChars:12000},ENH);
+    const paths=p.items.map(x=>x.path);
+    expect(paths).toContain(reviewAt("BE",id));
+    expect(paths.includes(intake(id))||pointers(p).includes(intake(id))).toBe(true);
+    const r=p.items.find(x=>x.path===reviewAt("BE",id))!;
+    expect(r.excerpt).toContain("not a firm order");
+    expect(r.counterEvidenceExcerptIncluded).toBe(true);
+    expect(r.declaredVerification).toBe("not_reverified");
+    expect(r.score).toBeLessThan(110);
+    expect(p.selected).toBeLessThanOrEqual(8);
+    expect(p.excerptChars).toBeLessThanOrEqual(12000);
+    expect(p.items.filter(x=>x.role==="research"&&x.path.startsWith("10_Knowledge/Company Research/")).every(x=>/BE/.test(x.path))).toBe(true);
+  },60_000);
+
+  it("AMD: a source-only intake is discoverable without a Review, an explicit industry hint keeps exact-issuer history, nothing is promoted",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"AMD","data center GPU revenue guidance");
+    add("02_Industries_Themes/AI Infrastructure.md","# AI Infrastructure\n\nAI accelerator demand and AMD NVDA GPU capacity.");
+    add("08_Daily_Weekly/Research Indexes/Primary Evidence - AMD Q2 2026 SEC10Q.md",[Y({verification:"verified_against_primary",
+      event_date:"2026-08-05",published_at:"2026-08-05"}),"# AMD Q2 2026 10-Q","","| Metric | Value |","|---|---|","| Revenue | $8.9bn |","| OCF | $1.6bn |"].join("\n"));
+    const q2="10_Knowledge/Company Research/2026-08-06 - AMD - Q2 cash conversion and FCF.md";
+    add(q2,[Y({company:["AMD"],verification:"not_reverified"}),"# AMD Q2 cash conversion",
+      "","AMD Q2 2026 operating cash flow, free cash flow and working capital; guidance revenue growth discussed."].join("\n"));
+    const q3="IN-4769C4CCBA852F4C";
+    add(intake(q3),source(q3,Array.from({length:40},(_,i)=>i%4===0?
+      "AMD Q3 2026 reconstructed corpus: data center revenue growth, MI GPU ramp and server CPU share; guidance for 2027 revenue growth above 80%.":
+      `Line ${i}: AMD Q3 2026 data center commentary and guidance detail ${i}.`)));
+    const nvda="IN-AAAAAAAAAAAAAAAA";
+    add(intake(nvda),source(nvda,["NVDA Q3 data center GPU guidance; AMD and other GPU competitors mentioned only in passing for 2027 revenue growth."]));
+    add(reviewAt("NVDA",nvda),review("NVDA",nvda,{analysis:["NVDA GPU data center guidance; AMD competition is a co-mention, not AMD evidence."]}));
+    const question="AMD Q3 2026 data center GPU revenue guidance 2027 growth server CPU";
+    const req={question,issuers:["AMD"],industry:"AI Infrastructure",focus:"earnings" as const,maxNotes:10,maxChars:14000};
+    const p=build(req,ENH);
+    const paths=p.items.map(x=>x.path);
+    expect(paths).toContain(q2);
+    expect(paths).not.toContain(intake(q3));
+    expect(pointers(p)).toContain(intake(q3));
+    expect(pointers(p)).toMatch(/issuer attribution not established/i);
+    expect(paths).not.toContain(reviewAt("NVDA",nvda));
+    expect(paths).not.toContain(intake(nvda));
+    expect(pointers(p)).not.toContain(intake(nvda));
+    // Once an AMD canonical Review links that historical Source, lineage attributes it.
+    const cf="IN-CF53DB5F533F3497";
+    await addExtra(intake(cf),source(cf,["UBS conference: AMD CFO reiterated >80% company revenue growth for 2027 and server doubling."]));
+    await addExtra(reviewAt("AMD",cf),review("AMD",cf,{event:"2026-12-01",
+      analysis:["AMD conference commentary confirms prior Q3 guidance; confirmation, not a new guidance increase."],
+      links:["01_Companies/AMD",intake(q3).replace(/\.md$/,"")]}));
+    const linked=build(req,ENH);
+    const item=linked.items.find(x=>x.path===intake(q3));
+    expect(item).toBeDefined();
+    expect(item?.role).toBe("research");
+    expect(item?.declaredVerification).toBe("not_reverified");
+    expect(item?.declaredEventDate).toBeNull();
+    expect(item?.declaredPublishedAt).toBeNull();
+    expect(item?.schemaCompatibility.canAutoUpdateThesis).toBe(false);
+    expect(linked.items.map(x=>x.path)).toContain(reviewAt("AMD",cf));
+  },60_000);
+
+  it("AMZN: the material canonical baseline Review is selected beside the stale Q2 primary record with declared chronology only",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"AMZN","AWS Ergo Trainium capacity inference cash conversion");
+    add("03_Concepts/Custom ASIC.md","# Custom ASIC\n\nAMZN Trainium custom silicon for AWS inference; concept hub.");
+    const q2="08_Daily_Weekly/Research Indexes/Primary Evidence - AMZN Q2 2026-07-31.md";
+    add(q2,[Y({verification:"verified_against_primary",event_date:"2026-07-30",published_at:"2026-07-30"}),"# AMZN Q2 2026",
+      "","| Metric | Value |","|---|---|","| AWS revenue | $40.1bn |","| TTM FCF | -$7.604bn |"].join("\n"));
+    const base="IN-1B7D17A3D292D805",cap="IN-9E57B6E1B635FDFE";
+    add(intake(base),source(base,["AMZN 2 Nov: AWS capacity commitments and Trainium inference ramp; cash conversion pressure from CapEx."]));
+    add(reviewAt("AMZN",base),review("AMZN",base,{event:"2026-11-02",
+      analysis:["AMZN AWS capacity baseline: Trainium inference capacity and Ergo-style model monetization depend on utilization.",
+        "AWS revenue growth and segment margin support the capacity plan; paid conversion is unproven."],
+      counter:["Cash conversion risk: consolidated TTM FCF turned negative as CapEx rose; incremental ROIC is unproven."],
+      links:["01_Companies/AMZN","03_Concepts/Custom ASIC"]}));
+    add(intake(cap),source(cap,["Attributed: AMZN capacity commitments for AWS inference clusters."]));
+    add(reviewAt("AMZN",cap),review("AMZN",cap,{analysis:["AMZN AWS capacity commitments are attributed, not issuer verified."]}));
+    const p=build({question:"AMZN Ergo AWS Trainium inference capacity monetization cash conversion",issuers:["AMZN"],maxNotes:7,maxChars:12000},ENH);
+    const paths=p.items.map(x=>x.path);
+    expect(paths).toContain(reviewAt("AMZN",base));
+    expect(paths).toContain(q2);
+    const r=p.items.find(x=>x.path===reviewAt("AMZN",base))!;
+    expect(r.declaredEventDate).toBe("2026-11-02");
+    expect(p.items.find(x=>x.path===q2)?.declaredEventDate).toBe("2026-07-30");
+    expect(r.excerpt).toMatch(/Cash conversion risk/);
+    expect(r.counterEvidenceExcerptIncluded).toBe(true);
+    expect(paths.includes(intake(base))||pointers(p).includes(intake(base))).toBe(true);
+    expect(JSON.stringify(p)).not.toMatch(/\blatest\b/i);
+  },60_000);
+
+  it("MU: substantive numeric passage beats a link-only tail, legacy same-submission pair counts once, empty counter heading is not complete",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"MU","HBM DRAM NAND pricing supply capacity contracts");
+    const primary="08_Daily_Weekly/Research Indexes/Primary Evidence - MU FY26Q4 2026-09-30.md";
+    add(primary,[Y({type:"primary_evidence",company:"MU",verification:"verified_against_primary",event_date:"2026-09-30",
+      published_at:"2026-09-30",period_end:"2026-09-03",received_at:"2026-10-17",source_sha256:null,dedup:"source_verified_dedup_pending"}),
+      "# MU FY26Q4 primary evidence","","## Source-backed claims","",
+      "| Claim | Value | Basis |","|---|---|---|","| Revenue | $54.229bn | GAAP |","| Gross margin | 86.8% | GAAP |",
+      "| Net income | $37.70bn | GAAP |","| Operating cash flow | $43.97bn | GAAP |","| Net capital expenditures | $10.77bn | reported |",
+      "| FY27Q1 revenue guidance | $61.5bn ± $1.5bn | guidance |","","## Verification scope","","Six selected fields checked against the issuer release.",
+      "","## Price-in","","Price-in unassessed; no valuation conclusion.","","## Related links","",
+      "- [[01_Companies/MU]] Micron MU history thesis HBM DRAM NAND pricing supply capacity contracts",
+      "- [[05_Thesis/Research Maps/Memory - Supply to Cash Flow]] Micron MU demand HBM DRAM NAND pricing supply capacity contracts margins earnings cash flow CapEx ROIC",
+      "- [[08_Daily_Weekly/Research Indexes/Company Evolution - MU]] Micron MU guidance versus actual counter-evidence corrections risks"].join("\n"));
+    const g11="00_Inbox/ChatGPT/2026-10-25-2a9f33da693d52bdb923";
+    const legacy=(n:string,role:string)=>[Y({type:"investment_review",source_type:"chatgpt_analysis",
+      verification:"imported_analysis_not_reverified",event_key:"MU|G11_NAND_TECHNOLOGY_ROADMAP|2026-10-21|MICRON_TECH_WEBINAR",
+      event_date:"2026-10-21",submission_sha256:"2a9f33da693d52bdb9233366481c418c0f9dac38e70f381a1dd201d462e54472"}),
+      `# ${n} G11 NAND roadmap (${role})`,"","Micron G11 NAND targets >400 layers, ~2x areal density vs G9, up to 1.5x NAND-interface I/O and volume ramp 2H CY2027; targets, not shipments.",
+      "Supply response from technology migration adds NAND bit supply before new fabs."].join("\n");
+    add(`${g11}/N01.md`,legacy("N01","source intake"));
+    add(`${g11}/N02.md`,legacy("N02","review"));
+    const a="IN-32DA15B9A49C0B89",b="IN-BEB9518EA4759BB9";
+    add(intake(b),source(b,["BofA-attributed: MU management says customers despec memory content due to shortage."]));
+    add(reviewAt("MU",b),review("MU",b,{analysis:["MU BofA-attributed shortage framing; SCA and repurchase authorization context."],
+      counter:["Alternative explanation: despeccing may reflect workload optimization or budget limits, not only shortage."]}));
+    add(intake(a),source(a,["BofA-attributed MU management paraphrase; confirmation of prior shortage framing."]));
+    add(reviewAt("MU",a),[review("MU",a,{analysis:["MU shortage-driven despeccing; partial thesis; confirmation of [[00_Inbox/ChatGPT/Investment Intake - IN-BEB9518EA4759BB9]], not independent."]})
+      .replace("## Canonical knowledge links","## Counter-evidence\n\n## Canonical knowledge links")].join("\n"));
+    const question="Micron Technology (MU): reconstruct historical business and investment thesis changes across fiscal quarters FY26 Q2/Q3/Q4 and latest stored evidence, demand HBM DRAM NAND pricing supply constraints capacity and contracts, revenue conversion margins earnings cash flow CapEx ROIC, guidance versus actual, counter-evidence corrections and risks.";
+    const p=build({question,issuers:["MU"],industry:"Memory",focus:"thesis",maxNotes:12,maxChars:18000},ENH);
+    const prim=p.items.find(x=>x.path===primary);
+    expect(prim).toBeDefined();
+    expect(prim!.excerpt).toContain("54.229");
+    expect(prim!.excerpt).toContain("43.97");
+    expect(prim!.excerpt).not.toMatch(/^---|verification: /m);
+    const g=p.items.filter(x=>x.path.startsWith(g11+"/"));
+    expect(g).toHaveLength(1);
+    expect(g[0].declaredVerification).toBe("imported_analysis_not_reverified");
+    expect([pointers(p),p.warnings.join("\n")].join("\n")).toMatch(/same (?:submission|source) family/i);
+    const ra=p.items.find(x=>x.path===reviewAt("MU",a));
+    if(ra){expect(ra.counterEvidenceExcerptIncluded).toBe(false);expect(pointers(p)).toContain(reviewAt("MU",a));}
+    for(const it of p.items)if(it.counterEvidenceExcerptIncluded)
+      expect(it.excerpt).toMatch(/(?:counter|ความเสี่ยง|risk)[^\n]*\n(?:\[[^\n]*\]\n)?(?:\s*\n)*[^\s#[][^\n]{8,}/i);
+    expect(p.selected).toBeLessThanOrEqual(12);
+    expect(p.excerptChars).toBeLessThanOrEqual(18000);
+  },60_000);
+
+  it("negative: mismatched or unknown intake links are reported, never attributed; read failure is not a bounded omission",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"BE","fuel cell permit");
+    const r1="IN-BBBBBBBBBBBBBBBB",other="IN-CCCCCCCCCCCCCCCC";
+    add(intake(other),source(other,["Unrelated intake text about BE fuel cell permit supply."]));
+    add(reviewAt("BE",r1),review("BE",r1,{sourcePath:intake(other),analysis:["BE fuel cell permit review with a mismatched Source link."]}));
+    const r2="IN-DDDDDDDDDDDDDDDD";
+    add(reviewAt("BE",r2),review("BE",r2,{analysis:["BE fuel cell permit review whose Source is not indexed."]}));
+    const r3="IN-EEEEEEEEEEEEEEEE";
+    add(reviewAt("BE",r3),review("BE",r3,{analysis:["BE fuel cell permit review that vanished after indexing."]}));
+    fs.rmSync(path.join(vault,reviewAt("BE",r3)));
+    const p=build({question:"BE fuel cell permit review",issuers:["BE"],maxNotes:12,maxChars:16000},ENH);
+    const text=pointers(p);
+    expect(p.items.map(x=>x.path)).not.toContain(intake(other));
+    expect(text).toMatch(/intake link mismatch/i);
+    expect(text).toContain(intake(r2));
+    expect(text).toMatch(/read failed/i);
+    expect(text).toContain(reviewAt("BE",r3));
+    expect(p.omitted).not.toContain(reviewAt("BE",r3));
+  },60_000);
+
+  it("negative: a clipped counter-evidence body is never flagged as included and the full note is pointed to",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"BE","fuel cell permit");
+    const id="IN-FFFFFFFFFFFFFFFF";
+    add(intake(id),source(id,["BE fuel cell permit repost."]));
+    add(reviewAt("BE",id),review("BE",id,{analysis:Array.from({length:12},(_,i)=>`BE fuel cell permit analysis paragraph ${i} `+"detail ".repeat(25)),
+      counter:["BE permit risk: "+"conversion uncertainty ".repeat(150)]}));
+    const p=build({question:"BE fuel cell permit",issuers:["BE"],maxNotes:5,maxChars:4500},ENH);
+    const r=p.items.find(x=>x.path===reviewAt("BE",id));
+    expect(r).toBeDefined();
+    expect(r!.counterEvidenceExcerptIncluded).toBe(false);
+    expect(r!.truncated).toBe(true);
+    expect(pointers(p)).toContain(reviewAt("BE",id));
+    expect(p.excerptChars).toBeLessThanOrEqual(4500);
+  },60_000);
+
+  it("canonical Review outside saturated FTS windows is still discovered, and window saturation and omissions are disclosed",async()=>{
+    const {add,build}=await kmeVault();
+    issuerNavigation(add,"BE","fuel cell permit");
+    for(let i=0;i<31;i++)add(`10_Knowledge/Company Research/2026-07-${String(1+i%28).padStart(2,"0")} - BE fuel cell permit note ${i}.md`,
+      [Y({company:["BE"]}),`# BE fuel cell permit ${i}`,"","BE fuel cell permit SpaceX order note."].join("\n"));
+    const id="IN-91F61BA7362DE321";
+    add(intake(id),source(id,["SpaceX proposed fuel cell permit naming BE."]));
+    add(reviewAt("BE",id),review("BE",id,{event:"2026-12-01",analysis:[...Array.from({length:30},(_,i)=>`Context paragraph ${i} about markets and power demand.`),
+      "BE SpaceX fuel cell permit is a proposal; order conversion unproven."]}));
+    const q={question:"BE SpaceX fuel cell permit order",issuers:["BE"],maxNotes:10,maxChars:12000};
+    const p=build(q,ENH);
+    expect(p.items.map(x=>x.path)).toContain(reviewAt("BE",id));
+    expect(pointers(p)).toMatch(/search window saturated/i);
+    expect(p.omitted.length).toBeLessThanOrEqual(15);
+    expect(pointers(p)).toMatch(/candidates were omitted by note\/character\/quota bounds/i);
+  },60_000);
+
+  it("enhanced mode keeps macro country isolation and draft trust labels",async()=>{
+    const build=await fixture();
+    await addExtra("10_Knowledge/Macro and Markets/2026-10 - Vietnam GDP.md","# Vietnam GDP macro growth\nVietnam policy, GDP and central bank liquidity.");
+    await addExtra("10_Knowledge/Macro and Markets/2026-10 - US CMBS.md","# US CMBS macro\nUnited States property debt and GDP liquidity.");
+    await addExtra("01_Companies/NVO.md","# NVO company\nHealthcare developments and incidental Vietnam mention.");
+    const m=(build as any)({question:"Vietnam GDP economic growth and central bank liquidity",industry:"Vietnam macro and markets",focus:"macro",maxNotes:12},ENH);
+    const paths=m.items.map((x:{path:string})=>x.path);
+    expect(paths).toContain("10_Knowledge/Macro and Markets/2026-10 - Vietnam GDP.md");
+    expect(paths).not.toContain("10_Knowledge/Macro and Markets/2026-10 - US CMBS.md");
+    expect(paths).not.toContain("01_Companies/NVO.md");
+    const n=(build as any)({question:"NVDA earnings",issuers:["NVDA"]},ENH);
+    expect(n.items.find((x:{role:string})=>x.role==="thesis")?.declaredVerification).toBe("not_reverified");
+    expect(n.items.find((x:{role:string})=>x.role==="thesis")?.schemaCompatibility.canAutoUpdateThesis).toBe(false);
+    expect(n.status).toBe("retrieval_only_not_verified");
+  },60_000);
+});

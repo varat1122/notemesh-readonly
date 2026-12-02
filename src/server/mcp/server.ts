@@ -376,7 +376,9 @@ export function createMcpServer(access: McpAccess, req: RequestInfo = {}): McpSe
     safe(({question,issuers,industry,focus,maxNotes,maxChars}: {
       question:string;issuers?:string[];industry?:string;focus?:Focus;maxNotes?:number;maxChars?:number
     }) => {
-      const pack = buildInvestmentContextPack({question,issuers,industry,focus,maxNotes,maxChars});
+      // Read-only research tool: opt into enhanced KME coverage. Internal
+      // planners keep the legacy selection/score contract.
+      const pack = buildInvestmentContextPack({question,issuers,industry,focus,maxNotes,maxChars},{coverage:"enhanced"});
       return json(withBoundary({...pack,researchInputPolicy:resolveResearchInputPolicy(process.env[PDF_RESEARCH_PROFILE_ENV]),items:fenceEach(pack.items,"excerpt")}));
     }),
   );

@@ -142,7 +142,191 @@ function declared(raw: string, notePath: string) {
   const f = splitFrontmatter(raw).data as Record<string,unknown>;
   return { declaredVerification:typeof f.verification==="string"?f.verification:null, declaredEventDate:dateOf(f.event_date), declaredPublishedAt:dateOf(f.published_at), schemaCompatibility: inspectCanonicalKnowledgeMetadata(notePath,f) };
 }
-export function buildInvestmentContextPack(req: Input): Pack {
+// ---- KME enhanced read-only coverage (opt-in) ------------------------------
+// The MCP research tool opts in. Internal planners (writeback routing, claim
+// review, decision packets) keep the legacy selection, score and excerpt
+// contract above; enhanced discovery never changes an item's score.
+export interface Options { coverage?: "legacy"|"enhanced" }
+const INTAKE_SOURCE=/^00_Inbox\/ChatGPT\/Investment Intake - (IN-[A-F0-9]{16})\.md$/;
+const ISSUER_REVIEW=/^10_Knowledge\/Company Research\/Investment Review - ([A-Z][A-Z0-9.-]{0,11}) - (IN-[A-F0-9]{16})\.md$/;
+const LEGACY_INBOX=/^(00_Inbox\/ChatGPT\/[^/]+)\/[^/]+\.md$/;
+const TICKER=/^[A-Z][A-Z0-9.-]{0,11}$/;
+const DISCOVERY_LIMIT=24, RESERVED_MIN_CHARS=900, NAVIGATION_CHARS=700;
+const GENERIC=new Set(["WHAT","WHICH","WHEN","WHERE","WHY","HOW","IS","ARE","WAS","WERE","THE","AND","OR","OF","TO","IN","ON","AT","BY","AS","IT","ITS","FOR","WITH","FROM","INTO","VERSUS","VS","ACROSS","THAN","THAT","THIS","THESE","DOES","DO","DID","NOT","BE"]);
+function isNavigation(path:string){return path.includes("Evidence and Update Rules")||/00_Investment_Evolution_Master|(?:^|\/)Company - [^/]+\.md$/.test(path);}
+// Issuers a legacy/inbox note DECLARES (frontmatter or a structured event key
+// whose first segment is the issuer). Prose mentions never attribute.
+function declaredIssuers(fm:Record<string,unknown>):string[]{
+  const values=["company","companies","issuer","issuers","ticker","tickers","entity","entities"]
+    .flatMap(k=>Array.isArray(fm[k])?fm[k] as unknown[]:[fm[k]]);
+  const out=values.filter((v):v is string=>typeof v==="string").map(v=>v.trim().toUpperCase()).filter(v=>TICKER.test(v));
+  if(typeof fm.event_key==="string"){const first=fm.event_key.split("|")[0].trim().toUpperCase();if(TICKER.test(first))out.push(first);}
+  return [...new Set(out)];
+}
+interface Attribution { issuer:string; via:"canonical_review"|"review_source_link"|"linked_from_issuer_review"|"issuer_note_link"|"declared_metadata"; family:string }
+type Frontmatter=(path:string)=>Record<string,unknown>|null;
+function familyOf(path:string){return INTAKE_SOURCE.exec(path)?.[1]??ISSUER_REVIEW.exec(path)?.[2]??LEGACY_INBOX.exec(path)?.[1]??path;}
+// Bounded issuer evidence by structure, not lexical popularity: the issuer's
+// canonical Reviews (exact filename subject), their declared same-intake
+// Source, Inbox Sources linked from an issuer Review/hub/timeline/primary
+// note, and legacy Inbox notes with a declared issuer. A Source whose own
+// Review names a different issuer is never re-attributed by a link.
+function discoverIssuerEvidence(issuers:string[],pool:Map<string,number>,fmOf:Frontmatter){
+  const attributed=new Map<string,Attribution>(),notes:string[]=[];
+  const subjectsFor=(id:string)=>(db().prepare("SELECT path FROM notes WHERE path GLOB ?")
+    .all(`10_Knowledge/Company Research/Investment Review - * - ${id}.md`) as {path:string}[])
+    .map(r=>ISSUER_REVIEW.exec(r.path)?.[1]).filter((x):x is string=>!!x);
+  const otherIssuerOnly=(path:string,t:string)=>{
+    const id=INTAKE_SOURCE.exec(path)?.[1];
+    if(id){const subjects=subjectsFor(id);return subjects.length>0&&!subjects.includes(t);}
+    const declared=declaredIssuers(fmOf(path)??{});
+    return declared.length>0&&!declared.includes(t);
+  };
+  const attribute=(path:string,a:Attribution,boost:number)=>{
+    if(!attributed.has(path))attributed.set(path,a);
+    pool.set(path,Math.max(pool.get(path)||0,boost));
+  };
+  const inboxLinks=(from:string)=>(db().prepare(
+    "SELECT DISTINCT resolved_path AS p FROM links WHERE source_path=? AND resolved_path GLOB '00_Inbox/ChatGPT/*' ORDER BY resolved_path LIMIT ?"
+  ).all(from,DISCOVERY_LIMIT) as {p:string}[]).map(r=>r.p).filter(p=>INTAKE_SOURCE.test(p)||LEGACY_INBOX.test(p));
+  const bounded=(rows:{path:string}[],what:string,t:string)=>{
+    if(rows.length>DISCOVERY_LIMIT)notes.push(`${what} discovery reached its bound (${DISCOVERY_LIMIT}) for ${t}; further notes may exist.`);
+    return rows.slice(0,DISCOVERY_LIMIT).map(r=>r.path);
+  };
+  for(const t of issuers){
+    const prefix=`10_Knowledge/Company Research/Investment Review - ${t} - `;
+    const reviews=bounded(db().prepare("SELECT path FROM notes WHERE substr(path,1,?)=? ORDER BY path LIMIT ?")
+      .all(prefix.length,prefix,DISCOVERY_LIMIT+1) as {path:string}[],"Issuer canonical Review",t).filter(p=>ISSUER_REVIEW.test(p));
+    for(const review of reviews){
+      const id=ISSUER_REVIEW.exec(review)![2];
+      attribute(review,{issuer:t,via:"canonical_review",family:id},30);
+      const declared=fmOf(review)?.original_source_path;
+      const sourceId=typeof declared==="string"?INTAKE_SOURCE.exec(declared)?.[1]:undefined;
+      if(typeof declared==="string"&&sourceId&&sourceId!==id){
+        notes.push(`Intake link mismatch: ${review} declares ${declared} (different intake); lineage from this Review not used.`);
+        continue;
+      }
+      if(typeof declared==="string"&&sourceId){
+        if(fmOf(declared)===null)notes.push(`Linked Source not indexed: ${declared} (declared by ${review}).`);
+        else attribute(declared,{issuer:t,via:"review_source_link",family:id},20);
+      }
+      for(const target of inboxLinks(review))
+        if(target!==declared&&!attributed.has(target)&&!otherIssuerOnly(target,t))
+          attribute(target,{issuer:t,via:"linked_from_issuer_review",family:familyOf(target)},20);
+    }
+    const primaryPrefix="08_Daily_Weekly/Research Indexes/Primary Evidence - "+t+" ";
+    const issuerNotes=[`01_Companies/${t}.md`,`08_Daily_Weekly/Research Indexes/Company Evolution - ${t}.md`,
+      ...(db().prepare("SELECT path FROM notes WHERE substr(path,1,?)=? ORDER BY path DESC LIMIT 12")
+        .all(primaryPrefix.length,primaryPrefix) as {path:string}[]).map(r=>r.path)];
+    for(const from of issuerNotes)for(const target of inboxLinks(from))
+      if(!attributed.has(target)&&!otherIssuerOnly(target,t))
+        attribute(target,{issuer:t,via:"issuer_note_link",family:familyOf(target)},20);
+    const legacy=bounded(db().prepare(
+      "SELECT path FROM notes WHERE path GLOB '00_Inbox/ChatGPT/*/*' AND (instr(frontmatter,?)>0 OR instr(frontmatter,?)>0) ORDER BY path LIMIT ?"
+    ).all(`"${t}"`,`"${t}|`,DISCOVERY_LIMIT+1) as {path:string}[],"Legacy Inbox declared-issuer",t);
+    for(const path of legacy)if(LEGACY_INBOX.test(path)&&declaredIssuers(fmOf(path)??{}).includes(t))
+      attribute(path,{issuer:t,via:"declared_metadata",family:familyOf(path)},25);
+  }
+  return {attributed,notes,otherIssuerOnly};
+}
+// Distinct query-term matches in the indexed text of each candidate. Bounded
+// (<=24 FTS queries over <=~100 known paths); never a semantic judgement.
+function termRelevance(paths:string[],terms:string[],failed:string[]):Map<string,number>{
+  const out=new Map(paths.map(p=>[p,0]));
+  if(!paths.length||!terms.length)return out;
+  try{
+    const stmt=db().prepare(`SELECT notes.path AS path FROM notes_fts JOIN notes ON notes.rowid=notes_fts.rowid WHERE notes_fts MATCH ? AND notes.path IN (${paths.map(()=>"?").join(",")})`);
+    for(const t of terms){
+      try{for(const r of stmt.all(`"${t.replace(/"/g,'""')}"`,...paths) as {path:string}[])out.set(r.path,(out.get(r.path)||0)+1);}
+      catch{failed.push("relevance:"+t);}
+    }
+  }catch{failed.push("relevance");}
+  return out;
+}
+const COUNTER_HEADING=/^\s{0,3}#{1,6}\s+.*(counter[- ]?evidence|contradict|invalidation|\brisks?\b|ข้อขัดแย้ง|ข้อโต้แย้ง|ความเสี่ยง)/i;
+const NAV_SECTION=/^\s{0,3}#{1,6}\s+.*\b(related|links?|see also|navigation|ingestion safety|evidence boundary)\b/i;
+const FIGURE=/[%$€£฿]|\d(?:[.,]\d+)?\s*(?:bn|billion|mn|million|[bmk]|gw|mw|bps|x)\b|\|[^|\n]*\d[^|\n]*\|/i;
+const LINK_LINE=/^\s*(?:[-*+]\s+|\d+\.\s+)?(?:\[\[|\[[^\]]*\]\(|https?:\/\/)/;
+interface Excerpt { excerpt:string; line:number; truncated:boolean; counterEvidenceExcerptIncluded:boolean }
+// Body-only, section-based excerpt with exact source line labels. Chooses
+// substantive sections (query terms, figures; link-only/boilerplate sections
+// discounted), reserves room for a real counter-evidence section, and sets
+// counterEvidenceExcerptIncluded only when its heading AND a body line are
+// fully visible. A note body that fits is returned whole.
+function substantiveExcerpt(raw:string,search:string[],max:number):Excerpt&{counter:"none"|"included"|"not_visible"|"empty";counterLine:number}{
+  const lines=raw.split(/\r?\n/);
+  const parsed=splitFrontmatter(raw);
+  const bodyStart=parsed.fmOffset>0&&lines.slice(parsed.fmOffset).some(s=>/[\p{L}\p{N}]/u.test(s))?parsed.fmOffset:0;
+  const end=Math.min(lines.length,bodyStart+1200);
+  const isHeading=(i:number)=>/^\s{0,3}#{1,6}\s/.test(lines[i]);
+  const isContent=(i:number)=>!isHeading(i)&&/[\p{L}\p{N}]/u.test(lines[i]);
+  const sections:{start:number;end:number;score:number;counter:boolean}[]=[];
+  for(let s=bodyStart,i=bodyStart+1;i<=end;i++){
+    if(i<end&&!isHeading(i))continue;
+    if(i>s){
+      const text=lines.slice(s,i).join("\n").toLowerCase();
+      const content=[...Array(i-s).keys()].map(k=>k+s).filter(isContent);
+      const hits=search.filter(t=>t.length>1&&text.includes(t.toLowerCase())).length;
+      const figures=content.filter(k=>/\d/.test(lines[k])&&FIGURE.test(lines[k])).length;
+      const linkShare=content.length?content.filter(k=>LINK_LINE.test(lines[k])).length/content.length:1;
+      let score=content.length?(hits+1.5*Math.min(figures,8))*(1-0.75*linkShare):0;
+      if(NAV_SECTION.test(lines[s]))score*=0.25;
+      sections.push({start:s,end:i,score,counter:COUNTER_HEADING.test(lines[s])});
+    }
+    s=i;
+  }
+  const counterSection=sections.find(x=>x.counter&&lines.slice(x.start+1,x.end).some((_,k)=>isContent(x.start+1+k)))??sections.find(x=>x.counter);
+  const chosen=new Set<number>();
+  let part:{i:number;n:number}|null=null;
+  const render=()=>{
+    const idx=[...chosen,...(part?[part.i]:[])].sort((a,b)=>a-b),out:string[]=[];
+    for(let k=0;k<idx.length;){
+      let j=k;while(j+1<idx.length&&idx[j+1]===idx[j]+1)j++;
+      const a=idx[k],b=idx[j];
+      const counter=counterSection&&a>=counterSection.start&&a<counterSection.end;
+      out.push((counter?`[Counter-evidence / risk section: source lines ${a+1}-${b+1}]\n`:`[Source lines ${a+1}-${b+1}]\n`)+
+        idx.slice(k,j+1).map(i=>part&&part.i===i?lines[i].slice(0,part.n):lines[i]).join("\n"));
+      k=j+1;
+    }
+    return out.join("\n\n");
+  };
+  const add=(from:number,to:number,limit:number)=>{
+    for(let i=from;i<to;i++){
+      if(chosen.has(i))continue;
+      chosen.add(i);
+      if(render().length<=limit)continue;
+      chosen.delete(i);
+      if(!part&&lines[i].trim()){part={i,n:0};const room=limit-render().length;if(room>=60)part.n=room;else part=null;}
+      return false;
+    }
+    return true;
+  };
+  if(lines.slice(bodyStart,end).join("\n").length+40<=max)add(bodyStart,end,max);
+  else{
+    if(counterSection&&lines.slice(counterSection.start+1,counterSection.end).some(s=>/[\p{L}\p{N}]/u.test(s)))
+      add(counterSection.start,counterSection.end,Math.min(max,Math.max(400,Math.floor(max*0.35))));
+    for(const sec of [...sections].sort((a,b)=>b.score-a.score||a.start-b.start)){
+      if(sec===counterSection)continue;
+      if(sec.score<=0||!add(sec.start,sec.end,max))break;
+    }
+    if(!chosen.size&&!(part as {i:number}|null))add(bodyStart,end,max);
+  }
+  const excerpt=render().slice(0,max);
+  const content=[...Array(end-bodyStart).keys()].map(k=>k+bodyStart).filter(isContent);
+  let counter:"none"|"included"|"not_visible"|"empty"="none",counterLine=-1;
+  if(counterSection){
+    counterLine=counterSection.start+1;
+    const body=content.filter(i=>i>counterSection.start&&i<counterSection.end);
+    counter=!body.length?"empty":chosen.has(counterSection.start)&&body.some(i=>chosen.has(i))?"included":"not_visible";
+  }
+  const clipped=part as {i:number;n:number}|null; // assigned inside add()
+  const first=Math.min(...chosen,clipped?.i??Infinity);
+  return {excerpt,line:(Number.isFinite(first)?first:bodyStart)+1,
+    truncated:clipped!==null||end<lines.length||content.some(i=>!chosen.has(i)),
+    counterEvidenceExcerptIncluded:counter==="included",counter,counterLine};
+}
+export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack {
+  const enhanced=opts.coverage==="enhanced";
   const question = req.question.trim().slice(0,1200);
   if (question.length<3) throw new Error("Question must contain at least 3 characters");
   const issuers = [...new Set((req.issuers||[]).map(s=>s.trim().toUpperCase()).filter(t=>/^[A-Z][A-Z0-9.-]{0,11}$/.test(t)))].slice(0,6);
@@ -211,6 +395,18 @@ export function buildInvestmentContextPack(req: Input): Pack {
       .all(prefix.length,prefix) as {path:string}[];
     for (const note of matches) if(exists(note.path)) pool.set(note.path,115);
   }
+  const fmCache=new Map<string,Record<string,unknown>|null>();
+  const fmOf:Frontmatter=(path)=>{
+    if(!fmCache.has(path)){
+      const row=db().prepare("SELECT frontmatter FROM notes WHERE path=?").get(path) as {frontmatter:string|null}|undefined;
+      let value:Record<string,unknown>|null=null;
+      if(row){try{value=row.frontmatter?JSON.parse(row.frontmatter) as Record<string,unknown>:{};}catch{value={};}}
+      fmCache.set(path,value);
+    }
+    return fmCache.get(path)!;
+  };
+  const kme=enhanced&&issuers.length?discoverIssuerEvidence(issuers,pool,fmOf):null;
+  const saturated:string[]=[];
   const searchTerms = [...new Set([...issuers,...topicTerms(req.industry||""),...terms(question)])].slice(0,12);
   const failed: string[] = [];
   const macroSubjectPaths = new Set<string>();
@@ -236,7 +432,7 @@ export function buildInvestmentContextPack(req: Input): Pack {
   const industryMatches = new Set<string>();
   if(issuers.length && req.industry){
     for(const topic of topicTerms(req.industry).slice(0,5)){
-      try{for(const hit of searchVault(topic,{limit:100}).hits)industryMatches.add(hit.path);}
+      try{const hits=searchVault(topic,{limit:100}).hits;if(enhanced&&hits.length>=100)saturated.push(topic);for(const hit of hits)industryMatches.add(hit.path);}
       catch{failed.push(topic);}
     }
   }
@@ -245,19 +441,31 @@ export function buildInvestmentContextPack(req: Input): Pack {
   const issuerPaths = new Set<string>();
   for (const ticker of issuers) {
     try {
-      for (const h of searchVault(ticker,{limit:100}).hits) issuerPaths.add(h.path);
+      const hits=searchVault(ticker,{limit:100}).hits;
+      if(enhanced&&hits.length>=100)saturated.push(ticker);
+      for (const h of hits) issuerPaths.add(h.path);
     } catch { failed.push(ticker); }
   }
   for (const term of searchTerms) {
     try {
-      for (const [i,h] of searchVault(term,{limit:30}).hits.entries()) {
+      const hits=searchVault(term,{limit:30}).hits;
+      if(enhanced&&hits.length>=30)saturated.push(term);
+      for (const [i,h] of hits.entries()) {
+        // Enhanced: a legacy Inbox note is admitted only by a DECLARED issuer.
+        if(kme&&!pool.has(h.path)&&LEGACY_INBOX.test(h.path)){
+          const t=declaredIssuers(fmOf(h.path)??{}).find(x=>issuers.includes(x));
+          if(t){kme.attributed.set(h.path,{issuer:t,via:"declared_metadata",family:familyOf(h.path)});pool.set(h.path,0);}
+        }
         const role=roleOf(h.path);
         const scopedIssuerNames=namedIssuers(h.path);
         if(issuers.length && scopedIssuerNames.length &&
           !scopedIssuerNames.some(t=>issuers.includes(t)))continue;
         if(issuers.length && role==="research" && !pool.has(h.path) &&
           (!h.path.startsWith("10_Knowledge/Company Research/") ||
-           (req.industry && !industryMatches.has(h.path))))continue;
+           (req.industry && !industryMatches.has(h.path) &&
+            // Enhanced: an explicit industry hint never silently drops
+            // research whose primary issuer is the requested issuer.
+            !(enhanced && scopedIssuerNames.some(t=>issuers.includes(t))))))continue;
         if(issuers.length && role==="industry" && req.industry &&
           !industryMatches.has(h.path))continue;
         // For generic company queries, a canonical Industry Hub merely
@@ -312,6 +520,26 @@ export function buildInvestmentContextPack(req: Input): Pack {
       focus==="earnings"&&/Primary Evidence|Event_Lineage/.test(path)?20:0;
     return {path,role,score:base[role]+boost+companyBonus+focusBonus+macroBonus+specificEventBonus-(role==="archive"?45:0)};
   }).sort((a,b)=>b.score-a.score||a.path.localeCompare(b.path));
+  const relTerms=[...new Set((question.match(/[\p{L}\p{N}][\p{L}\p{N}_.-]{1,35}/gu)||[]).map(x=>x.toUpperCase()))]
+    .filter(t=>!issuers.includes(t)&&!STOP_SCOPE.has(t)&&!GENERIC.has(t)).slice(0,24);
+  const excerptTerms=enhanced?[...new Set([...issuers,...topicTerms(req.industry||""),...relTerms])].slice(0,24):searchTerms;
+  // Enhanced: reserve 2-3 bounded slots for the most query-relevant issuer
+  // evidence families (canonical Review + Source, declared legacy history);
+  // declared chronology breaks ties, unknown dates stay unknown (never mtime).
+  // Scores are untouched: reservation changes selection order only.
+  const reserved=new Set<string>(),overflow:string[]=[];
+  if(kme){
+    const families=new Map<string,string[]>();
+    for(const [path,a] of kme.attributed)if(pool.has(path)){const list=families.get(a.family)??[];list.push(path);families.set(a.family,list);}
+    const primaries=[...families.values()].map(ps=>ps.find(p=>ISSUER_REVIEW.test(p))??[...ps].sort().find(p=>LEGACY_INBOX.test(p))??[...ps].sort()[0]);
+    const relevance=termRelevance(primaries,relTerms,failed);
+    const when=(p:string)=>{const f=fmOf(p)??{};return dateOf(f.event_date)??dateOf(f.published_at)??"";};
+    const ordered=primaries.filter(p=>(relevance.get(p)||0)>0).sort((a,b)=>
+      (relevance.get(b)||0)-(relevance.get(a)||0)||when(b).localeCompare(when(a))||a.localeCompare(b));
+    const slots=maxNotes>=12?3:2;
+    for(const p of ordered.slice(0,slots))reserved.add(p);
+    overflow.push(...ordered.slice(slots,slots+3));
+  }
   const items: Item[] = [];
   // Archived chat excerpts are a last resort and may repeat one issuer event.
   // Prefer current Thesis, original-source review and company evolution unless
@@ -322,18 +550,47 @@ export function buildInvestmentContextPack(req: Input): Pack {
   const roleCounts=new Map<Role,number>();
   let remaining=budget;
   const omitted: string[]=[];
+  let pending=reserved.size;
+  const reservedFamilies=new Map([...reserved].map(p=>[kme?.attributed.get(p)?.family??p,p] as const));
+  const readFailed:string[]=[],counterNotes:string[]=[],familyNotes:string[]=[],dynamicWarnings:string[]=[];
+  const familySelected=new Map<string,string[]>();
   for (const row of rank) {
+    const isReserved=reserved.has(row.path);
+    const attribution=kme?.attributed.get(row.path);
     if (row.role==="archive" && !allowArchived) {omitted.push(row.path);continue;}
-    if (items.length>=maxNotes||remaining<250) {omitted.push(row.path);continue;}
+    // One selected item per legacy submission family; the reserved member wins.
+    const sibling=attribution&&LEGACY_INBOX.test(row.path)?
+      familySelected.get(attribution.family)?.[0]??(isReserved?undefined:reservedFamilies.get(attribution.family)):undefined;
+    if(sibling){
+      familyNotes.push(`Same submission family as ${sibling} (one origin, not independent; not selected): ${row.path}`);
+      if(isReserved)pending--;
+      omitted.push(row.path);continue;
+    }
+    // Non-reserved candidates leave room (notes and characters) for reserved ones.
+    const hold=isReserved?0:pending;
+    if (items.length+hold>=maxNotes||remaining-hold*RESERVED_MIN_CHARS<250) {if(isReserved)pending--;omitted.push(row.path);continue;}
     const n=roleCounts.get(row.role)||0;
-    if(n>=(quota[row.role]??4)){omitted.push(row.path);continue;}
+    if(!isReserved&&n>=(quota[row.role]??4)){omitted.push(row.path);continue;}
     try {
       const raw=readNote(row.path).content;
-      const excerpt=selectedLines(raw,searchTerms,Math.min(2000,remaining),row.role);
-      if(!excerpt.excerpt.trim())continue;
+      let excerpt:Excerpt;
+      if(enhanced){
+        const cap=Math.min(2000,remaining-hold*RESERVED_MIN_CHARS,isNavigation(row.path)?NAVIGATION_CHARS:2000);
+        const {counter,counterLine,...visible}=substantiveExcerpt(raw,excerptTerms,cap);
+        if(counter==="not_visible")counterNotes.push(`Counter-evidence/risk section present but not fully visible in the bounded excerpt; read full note: ${row.path} (source line ${counterLine})`);
+        if(counter==="empty")counterNotes.push(`Counter-evidence/risk heading has no body text (not counted as included): ${row.path} (source line ${counterLine})`);
+        excerpt=visible;
+      }else excerpt=selectedLines(raw,searchTerms,Math.min(2000,remaining),row.role);
+      if(!excerpt.excerpt.trim()){if(isReserved)pending--;continue;}
       items.push({path:row.path,role:row.role,...declared(raw,row.path),score:row.score,...excerpt});
       roleCounts.set(row.role,n+1);remaining-=excerpt.excerpt.length;
-    } catch {omitted.push(row.path);}
+      if(isReserved)pending--;
+      if(attribution)familySelected.set(attribution.family,[...(familySelected.get(attribution.family)??[]),row.path]);
+    } catch {
+      // Enhanced: an operational read failure is reported, not hidden as a bounded omission.
+      if(enhanced){readFailed.push(row.path);if(isReserved)pending--;}
+      else omitted.push(row.path);
+    }
   }
   const roles=new Set(items.map(x=>x.role));
   const incomplete=[...absent];
@@ -349,6 +606,30 @@ export function buildInvestmentContextPack(req: Input): Pack {
       incomplete.push("No source-declared primary macro/statistical evidence selected; verify the official data release before analysis.");
   }
   if(failed.length)incomplete.push("Search failed on terms: "+failed.join(", "));
+  if(enhanced){
+    const selected=new Set(items.map(x=>x.path));
+    const pointerNotes:string[]=[];
+    if(kme){
+      for(const p of reserved)if(!selected.has(p)&&!readFailed.includes(p))pointerNotes.push(`Issuer-attributed evidence not selected within bounds (read full note): ${p}`);
+      for(const p of overflow)if(!selected.has(p))pointerNotes.push(`Further issuer-attributed evidence not selected within bounds (read full note): ${p}`);
+      for(const [family,members] of familySelected){
+        if(members.length>1)dynamicWarnings.push(`Same source family ${family}: ${members.join(" + ")}. One origin; a Review is AI analysis of its Source, not independent corroboration.`);
+        if(members.some(p=>ISSUER_REVIEW.test(p)))for(const [p,a] of kme.attributed)
+          if(a.family===family&&INTAKE_SOURCE.test(p)&&!selected.has(p))
+            pointerNotes.push(`Linked Source not selected (same intake ${family} as the selected Review; read for the original text): ${p}`);
+      }
+      const lexical=[...issuerPaths].filter(p=>p.startsWith("00_Inbox/")&&!kme.attributed.has(p)&&!selected.has(p)&&
+        !issuers.every(t=>kme.otherIssuerOnly(p,t))).slice(0,3);
+      for(const p of lexical)pointerNotes.push(`Inbox issuer-term match, issuer attribution not established (no declared issuer, issuer Review or issuer-note link; not selected as evidence; verify before use): ${p}`);
+    }
+    const questionTerms=new Set((question.match(/[\p{L}\p{N}][\p{L}\p{N}_.-]{1,35}/gu)||[]).map(x=>x.toUpperCase()));
+    if(questionTerms.size>10)incomplete.push(`Only the first 10 question terms were searched lexically (${questionTerms.size} distinct); further terms only rank already discovered issuer evidence.`);
+    if(saturated.length)incomplete.push(`Lexical search window saturated (top-N hits returned) for: ${[...new Set(saturated)].slice(0,8).join(", ")}; unobserved candidates may exist and few or zero selected results do not establish absence.`);
+    if(kme)incomplete.push(...kme.notes.slice(0,8));
+    if(readFailed.length)incomplete.push(`Read failed (operational failure, not a bounded omission): ${readFailed.slice(0,8).join("; ")}`);
+    if(omitted.length>15)incomplete.push(`${omitted.length} candidates were omitted by note/character/quota bounds; omitted lists the first 15.`);
+    incomplete.push(...pointerNotes.slice(0,8),...familyNotes.slice(0,4),...counterNotes.slice(0,6));
+  }
   return {
     status:"retrieval_only_not_verified",question,issuers,focus,industry:req.industry?.slice(0,140)||null,
     items,considered:rank.length,selected:items.length,excerptChars:budget-remaining,
@@ -359,6 +640,7 @@ export function buildInvestmentContextPack(req: Input): Pack {
       "An archived AI repost is not independent corroboration; deduplicate issuer+source+metric+fiscal period.",
       "Use full original notes and current external filings/consensus for investment decisions. This tool is read-only.",
       "Contradiction/risk sections are discoverability hints, not exhaustive counter-evidence verification. Original context must be read in full where material.",
+      ...dynamicWarnings,
     ]
   };
 }
