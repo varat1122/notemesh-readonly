@@ -16,7 +16,7 @@ process.env.SAFE_EDIT_SINGLE_WRITER="1";
 process.env.M55_REQUIRE_TYPED_REVIEW="1";
 process.env.ENCRYPTION_KEY??=Buffer.alloc(32,7).toString("base64");
 const access:McpAccess={read:true,write:false,label:"oauth:m54-edit",scopes:["vault:read","vault:edit"]};
-const news={domain:"company",entities:["NVDA"],topic:"Synthetic NVIDIA supply demand note",
+const news={domain:"company",acquisitionChannel:"user_submitted",entities:["NVDA"],topic:"Synthetic NVIDIA supply demand note",
   sourceKind:"archived_chat",inputFormat:"text",sourceChat:"Micro 251026",
   extractedText:"Synthetic test source: Nvidia supply is hypothetical; no real claims or facts.",
   completedAnalysis:"## สรุป\nข้อมูลสมมติสำหรับระบบทดสอบ ไม่ใช้ปรับ Thesis.",
@@ -92,7 +92,7 @@ it("M56 MCP contract links a Feed Only source when later research reorders entit
     fs.writeFileSync(path.join(vault,rel),"# Fixture\n");
     (await import("../vault/indexer")).reindexPath(rel);
   }
-  const raw={domain:"company",entities:["NVDA","MU"],topic:"Synthetic cross-issuer",inputFormat:"text",
+  const raw={domain:"company",acquisitionChannel:"user_submitted",entities:["NVDA","MU"],topic:"Synthetic cross-issuer",inputFormat:"text",
     sourceKind:"social_repost",sourceChat:"Micro source",sourceLanguage:"en",publisher:"Original attribution",
     extractedText:"M56 synthetic multi-issuer news excerpt with unverified pricing claim",captureOnly:true};
   const reviewed={...raw,captureOnly:undefined,sourceChat:"Micro research",publisher:"Revised attribution",
@@ -133,7 +133,7 @@ it("M55 API contract holds incomplete Memory review while preserving Source, the
     whatChangedTh:"ยังไม่ยืนยันว่าเป็นข้อมูลใหม่",mechanismTh:"ราคาหน่วยความจำอาจกระทบกำไร",
     thesisImplicationTh:"ยังไม่เปลี่ยน Thesis",counterEvidenceTh:"ยังไม่มีอนุกรมราคาต้นฉบับ",
     requiredEvidenceTh:"ต้องตรวจรายงานธนาคารต้นฉบับ"};
-  const base={domain:"industry",entities:["MU","SK hynix","Samsung"],topic:"Memory X repost",inputFormat:"text",
+  const base={domain:"industry",acquisitionChannel:"user_submitted",entities:["MU","SK hynix","Samsung"],topic:"Memory X repost",inputFormat:"text",
     sourceKind:"social_repost",sourceLanguage:"en",sourceChat:"MICRO 261026",sourceChannel:"social_repost",
     attributedOrigin:"J.P. Morgan",originalDocumentAccess:"excerpt_only",
     publisher:"RealNickMugalli repost",extractedText:"JPMorgan-attributed historical Memory boom/bust social repost M55 integration",
@@ -389,8 +389,13 @@ it("reuses receipt-bound pre-selection Source and Review bytes across an upgrade
     const feed = await prepare(c.client,{...fixture.input,completedAnalysis:undefined,researchReview:undefined,captureOnly:true});
     expect(feed.previews).toHaveLength(0);
     expect(feed.steps[0].receiptKey).toBe(source.operationId);
-    // A real pre-upgrade Feed Only receipt can be continued by the new renderer.
-    const continuation = await prepare(c.client,fixture.input);
+    // A legacy label alone cannot establish acquisition for a new Review.
+    const unresolved = await prepare(c.client,fixture.input);
+    expect(unresolved.qualityIssues).toContain("source_acquisition_unknown");
+    expect(unresolved.steps.map((s:any) => s.state)).toEqual(["verified_existing","hold_quality_gate"]);
+    expect(unresolved.previews).toHaveLength(0);
+    // An explicit supported declaration permits continuation without editing Source.
+    const continuation = await prepare(c.client,{...fixture.input,acquisitionChannel:"user_submitted"});
     expect(continuation.steps.map((s:any) => s.state)).toEqual(["verified_existing","needs_create"]);
     const previewRow = db().prepare("SELECT after_text FROM safe_edit_operations WHERE id=?").get(continuation.previews[0].operationId) as {after_text:string};
     expect(previewRow.after_text).toContain("Selected source record:");

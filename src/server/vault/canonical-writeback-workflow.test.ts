@@ -30,7 +30,7 @@ async function seed(notePath:string,content:string){
   const {reindexPath}=await import("./indexer");
   reindexPath(notePath);
 }
-const news={domain:"industry" as const,entities:["SK hynix","Samsung Electronics","Micron","Kioxia"],
+const news={domain:"industry" as const,acquisitionChannel:"user_submitted" as const,entities:["SK hynix","Samsung Electronics","Micron","Kioxia"],
   themes:["Memory"],entityRoles:[
     {entity:"SK hynix",role:"covered_company" as const},
     {entity:"Samsung Electronics",role:"covered_company" as const},
@@ -73,7 +73,7 @@ describe("M5.6 source identity and immutable legacy receipt linking",()=>{
   thesisImplicationTh:"ยังไม่ปรับ Thesis หรือราคาเป้าหมายจนกว่าจะทราบ Realized Pricing และ FCF",
   counterEvidenceTh:"การขยาย Capacity ต้องใช้ CapEx สูงและต้นทุนดอกเบี้ยอาจกดกำไร",
   requiredEvidenceTh:"ต้องตรวจรายงาน Truist ต้นฉบับและนิยามสัญญาต่อ MW"};
- const base={domain:"company" as const,entities:["NBIS","CRWV"],topic:"AI Cloud pricing",
+ const base={domain:"company" as const,acquisitionChannel:"user_submitted" as const,entities:["NBIS","CRWV"],topic:"AI Cloud pricing",
   inputFormat:"text" as const,sourceKind:"social_repost" as const,sourceLanguage:"en",
   extractedText:original,sourceChat:"MICRO Test 2",publisher:"Truist attributed",
   themes:["AI Infrastructure"],entityRoles:[{entity:"NBIS",role:"covered_company" as const},{entity:"CRWV",role:"covered_company" as const}],
@@ -202,7 +202,7 @@ describe("M5.3 canonical Safe Edit recipes and verified ChatGPT readiness",()=>{
     thesisImplicationTh:"ยังไม่ปรับ Thesis หรือสรุปว่าราคาถึงจุดต่ำสุด",
     counterEvidenceTh:"ช่วงเวลาของผลตอบแทนและสถิติรอบลงยังไม่ได้ตรวจจากต้นทาง",
     requiredEvidenceTh:"ต้องตรวจรายงาน JPMorgan ต้นฉบับและชุดราคาที่ปรับ Corporate Action แล้ว"};
-  const base={domain:"industry" as const,entities:["MU","SK hynix","Samsung"],topic:"Memory boom bust X repost",
+  const base={domain:"industry" as const,acquisitionChannel:"user_submitted" as const,entities:["MU","SK hynix","Samsung"],topic:"Memory boom bust X repost",
     inputFormat:"text" as const,sourceKind:"social_repost" as const,sourceLanguage:"en",sourceChat:"MICRO 261026",
     publisher:"RealNickMugalli X repost attributing J.P. Morgan",sourceChannel:"social_repost",
     attributedOrigin:"J.P. Morgan",originalDocumentAccess:"excerpt_only" as const,
@@ -354,7 +354,7 @@ describe("M5.3 canonical Safe Edit recipes and verified ChatGPT readiness",()=>{
   expect(p.sourceCapture.attachmentVerified).toBe(false);
  });
  it("M53-F08 portfolio capture routes only to unprotected source/review, no automatic portfolio mutation",async()=>{
-  const p=await route({domain:"asset",entities:["Team Portfolio"],topic:"ทีม Capture",
+  const p=await route({domain:"asset",acquisitionChannel:"user_submitted",entities:["Team Portfolio"],topic:"ทีม Capture",
     sourceKind:"user_commentary",inputFormat:"screenshot",contentTypes:["portfolio_snapshot"],
     extractedText:"ภาพพอร์ตของทีมที่ผู้ใช้ส่งมา ยังไม่ตรวจตำแหน่งหรือมูลค่า",
     sourceChat:"Portfolio 251026",completedAnalysis:"Capture-only: no trade, no target exposure and no manager sign-off."});

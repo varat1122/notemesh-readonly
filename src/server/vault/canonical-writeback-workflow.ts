@@ -84,20 +84,27 @@ function toStep(kind:CanonicalSafeEditStep["kind"],path:string,content:string,ta
 }
 
 // Older canonical creates used the path and exact rendered digest as the ID.
-function legacyCreateReceipt(step: CanonicalSafeEditStep): "absent" | "verified" | "conflict" {
+function legacyCreateReceipt(step: CanonicalSafeEditStep, allowBoundId = false): "absent" | "verified" | "conflict" {
   const journal = db();
   if (!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_edit_operations'").get())
     return "absent";
-  const row = journal.prepare(`SELECT status, after_hash, receipt, id, json_extract(payload,'$.path') AS path,
+  const columns = `SELECT status, after_hash, receipt, id, json_extract(payload,'$.path') AS path,
+    json_extract(payload,'$.change.kind') AS kind FROM safe_edit_operations`;
+  // A leftover hash-only preview must not shadow an actual written M5.4
+  // input-bound receipt. Keep the historical strict lookup unchanged below.
+  const row = (allowBoundId ? journal.prepare(`${columns}
+    WHERE status='written' AND after_hash=? AND json_extract(payload,'$.path')=?
+    AND json_extract(payload,'$.change.kind')='create' ORDER BY rowid DESC LIMIT 1`)
+    .get(step.expectedSha256,step.path) : journal.prepare(`SELECT status, after_hash, receipt, id, json_extract(payload,'$.path') AS path,
     json_extract(payload,'$.change.kind') AS kind
     FROM safe_edit_operations WHERE id=? OR (json_extract(payload,'$.path')=?
     AND json_extract(payload,'$.change.kind')='create' AND status='written')
-    ORDER BY (id=?) DESC LIMIT 1`).get(step.receiptKey,step.path,step.receiptKey) as
+    ORDER BY (id=?) DESC LIMIT 1`).get(step.receiptKey,step.path,step.receiptKey)) as
     {status:string;after_hash:string;receipt:string|null;id:string;path:string;kind:string} | undefined;
   if (!row) return "absent";
   try {
     const r = JSON.parse(row.receipt ?? "null");
-    if (row.status === "written" && row.kind === "create" && row.id === step.receiptKey && row.path === step.path &&
+    if (row.status === "written" && row.kind === "create" && (allowBoundId || row.id === step.receiptKey) && row.path === step.path &&
         row.after_hash === step.expectedSha256 && r?.operationId === row.id && r.path === row.path &&
         r.beforeHash === sha("") && r.afterHash === row.after_hash && r.write === "written" && r.readback === "verified" && r.reindex === "verified")
       return "verified";
@@ -131,9 +138,19 @@ export function buildCanonicalSafeEditWorkflow(
   const tag="InvestmentIntake"+plan.planId.slice(3);
   const event=plan.chronology.eventDate,published=plan.chronology.publicationDate;
   const attachment=plan.sourceCapture.attachmentVerified?"hash_readback_verified_user_bytes":"not_verified";
+  // RQ-2 FIX A, adapted to PR194: missing acquisition is honestly unknown for
+  // new captures. Neither genre, URL nor prose in sourceChat establishes origin.
+  const acquisition=input.acquisitionChannel??"unknown";
+  const representation=input.contentRepresentation??"unknown";
+  const coverage=input.originalDocumentAccess??"not_obtained";
+  const userSubmitted=acquisition==="user_submitted";
+  const provenanceBasis=input.acquisitionChannel===undefined?"acquisition_not_declared":"caller_declared_not_independently_verified";
   const proposedSourceContent=[
-    "---","type: investment_source_intake","source_type: user_supplied",
-    "verification: not_reverified","status: user_input_not_publisher_verified",
+    "---","type: investment_source_intake",`source_type: ${userSubmitted?"user_supplied":"attributed"}`,
+    "verification: not_reverified",`status: ${userSubmitted?"user_input":"attributed_source"}_not_publisher_verified`,
+    `acquisition_channel: ${yaml(acquisition)}`,`document_coverage: ${yaml(coverage)}`,
+    `content_representation: ${yaml(representation)}`,
+    `provenance_basis: ${provenanceBasis}`,
     `intake_id: ${yaml(plan.planId)}`,`source_chat: ${yaml(sourceChat)}`,
     `source_kind: ${yaml(plan.sourceKind)}`,`input_format: ${yaml(plan.inputFormat)}`,
     `source_language: ${yaml(plan.sourceLanguage)}`,`attributed_publisher: ${yaml(input.publisher)}`,
@@ -143,22 +160,40 @@ export function buildCanonicalSafeEditWorkflow(
     `selected_text_sha256: ${plan.sourceCapture.selectedTextSha256}`,
     `verified_original_byte_sha256: ${yaml(plan.sourceCapture.verifiedOriginalByteSha256)}`,
     `source_text_sha256: ${sha(input.extractedText)}`,"---","",
-    `# Attributed User Source — ${plan.planId}`,"",
+    `# Attributed ${userSubmitted?"User ":""}Source — ${plan.planId}`,"",
     `Source token: ${tag}`,"",
-    "## Selected user-supplied investment text (original language)","",
+    "## Acquisition and coverage","",
+    `- Acquisition channel: ${acquisition} (${input.acquisitionChannel===undefined?"not declared":"caller-declared, not independently verified"})`,
+    `- Document coverage: ${coverage}; selected text representation: ${representation}`,
+    "- Access, representation and publisher attribution are separate declarations. A URL or primary-source genre does not verify any of them.","",
+    "## Preserved source text","",
     originalFence(input.extractedText),
     "## Evidence boundary","",
-    "The submitted text and attribution are preserved, but issuer/broker authenticity and claim truth were not independently verified by this receipt.",""
+    "The text hashes identify the selected captured text, not an original publisher file. Paraphrase and transcription are not authenticated originals. Persistence requires a separate actual write receipt; acquisition, publisher authenticity and claim truth remain unverified.",""
   ].join("\n");
   // M5.6: a proven prior Source receipt is immutable. Do not regenerate it
   // with today's publisher label, sourceChat or classification and then call
   // the changed whole-note hash a conflict; link its exact readback bytes.
   let sourceContent=proposedSourceContent;
+  let capturedAcquisition:string=acquisition;
+  const provenanceIssues:string[]=[];
   if(plan.sourceIdentity.existingSourcePath){
     if(plan.sourceIdentity.existingSourcePath!==rawPath)throw Error("M56_SOURCE_PATH_MISMATCH");
     sourceContent=readNote(rawPath).content;
     if(sha(sourceContent)!==plan.sourceIdentity.existingSourceSha256)
       throw Error("M56_SOURCE_CHANGED_DURING_PLAN");
+    const fm=splitFrontmatter(sourceContent).data;
+    capturedAcquisition=typeof fm.acquisition_channel==="string"?fm.acquisition_channel:"unknown";
+    // A legacy user_supplied label was produced by the faulty renderer. It is
+    // not evidence that the channel was user_submitted. An explicit matching
+    // declaration may support a new Review; an incompatible one needs correction.
+    if(input.acquisitionChannel!==undefined && (
+      (typeof fm.acquisition_channel==="string" && fm.acquisition_channel!=="unknown" && fm.acquisition_channel!==acquisition) ||
+      (fm.acquisition_channel===undefined && fm.source_type==="user_supplied" && acquisition!=="user_submitted")
+    )) provenanceIssues.push("existing_source_acquisition_conflict_correction_required");
+    if(input.contentRepresentation!==undefined && typeof fm.content_representation==="string" &&
+      fm.content_representation!=="unknown" && fm.content_representation!==representation)
+      provenanceIssues.push("existing_source_representation_conflict_correction_required");
   }
   const companyLinks=plan.routingV2.companyHubs.map(x=>`- ${wiki(x.path)} — ${x.role??"mentioned"}, caller-declared`);
   const themeLinks=plan.routingV2.industryHubs.map(x=>`- ${wiki(x.path)} — existing industry context`);
@@ -183,11 +218,17 @@ export function buildCanonicalSafeEditWorkflow(
     ""
   ]:[];
   const sourceProvenanceLine = `- Selected source record: ${wiki(rawPath)}`;
-  const reviewContent=[
+  const renderReview=(includeProvenance:boolean)=>[
     "---","type: investment_research_review","source_type: chatgpt_analysis",
     "verification: not_reverified","status: analyst_review_not_user_endorsed",
     `intake_id: ${yaml(plan.planId)}`,`source_chat: ${yaml(sourceChat)}`,
     `source_kind: ${yaml(plan.sourceKind)}`,`attributed_publisher: ${yaml(input.publisher)}`,
+    ...(includeProvenance && (input.acquisitionChannel!==undefined || input.contentRepresentation!==undefined)?[
+      `acquisition_channel: ${yaml(acquisition)}`,`document_coverage: ${yaml(coverage)}`,
+      `content_representation: ${yaml(representation)}`,
+      `captured_source_acquisition_channel: ${yaml(capturedAcquisition)}`,
+      `provenance_basis: ${provenanceBasis}`
+    ]:[]),
     ...(input.researchReview?[
       `source_channel: ${yaml(input.sourceChannel??plan.sourceKind)}`,
       `attributed_origin: ${yaml(input.attributedOrigin??input.publisher)}`,
@@ -218,6 +259,7 @@ export function buildCanonicalSafeEditWorkflow(
     "- This note does not change Current Thesis, Evidence Register, Portfolio or Company Evolution Timeline.",
     "- Duplicate, pricing, market expectation and broker versions still require original-source adjudication.",""
   ].join("\n");
+  const reviewContent=renderReview(true),legacyReviewContent=renderReview(false);
   const hasSourceMatch=plan.sourceEventReview.status==="possible_same_source_event_candidates"||
     plan.exactClaimReview.classification==="duplicate_candidate";
   // A previously imported generic review with the same intake ID must be
@@ -230,6 +272,15 @@ export function buildCanonicalSafeEditWorkflow(
     db().prepare("SELECT 1 FROM notes WHERE path=? LIMIT 1").get(legacy))||Boolean(otherCanonical);
   const sourceStep=toStep("source_intake",rawPath,sourceContent,tag,false);
   let reviewStep=captureOnly?null:toStep("canonical_review",reviewPath,reviewContent,tag,hasSourceMatch||legacyConflict);
+  // New declarations never rewrite a completed historical Review. Only an
+  // exact old rendering AND independently persisted create receipts may reuse
+  // those bytes. M5.4 IDs can be bound to the selected input, not just the hash.
+  if(plan.sourceIdentity.existingSourcePath && sourceStep.state==="verified_existing" &&
+    reviewStep?.state==="hold_conflict" && legacyCreateReceipt(sourceStep,true)==="verified"){
+    const historical=toStep("canonical_review",reviewPath,legacyReviewContent,tag,true);
+    if(historical.state==="verified_existing" && legacyCreateReceipt(historical,true)==="verified")
+      reviewStep=historical;
+  }
   if (plan.sourceIdentity.existingSourcePath &&
       !Object.hasOwn(splitFrontmatter(sourceContent).data,"selected_text_sha256")) {
     const sourceReceipt = legacyCreateReceipt(sourceStep);
@@ -239,14 +290,22 @@ export function buildCanonicalSafeEditWorkflow(
     } else if (sourceReceipt === "verified" && sourceStep.state === "verified_existing" && reviewStep?.state === "hold_conflict") {
       // Only the server-generated provenance line differed in that renderer.
       // Retain every byte of the freshly rendered analysis, metadata and links.
-      const legacyContent = reviewContent.replace("\n" + sourceProvenanceLine + "\n",
+      const legacyContent = legacyReviewContent.replace("\n" + sourceProvenanceLine + "\n",
         `\n- Exact user-supplied source: ${wiki(rawPath)}\n`);
       const historical = toStep("canonical_review",reviewPath,legacyContent,tag,true);
       if (historical.readbackVerified && legacyCreateReceipt(historical) === "verified")
         reviewStep = historical;
     }
   }
-  if(reviewStep&&qualityIssues.length){
+  // An omitted field on a receipt-backed completed replay is not new capture
+  // or reclassification. Never use file existence alone to grant this exception.
+  const completedReplay=sourceStep.state==="verified_existing" && reviewStep?.state==="verified_existing" &&
+    legacyCreateReceipt(sourceStep,true)==="verified" && legacyCreateReceipt(reviewStep,true)==="verified";
+  if(acquisition==="unknown" && !(input.acquisitionChannel===undefined && input.contentRepresentation===undefined && completedReplay))
+    provenanceIssues.push("source_acquisition_unknown");
+  qualityIssues.push(...provenanceIssues);
+  // Preserve stronger conflict/index/event failures; provenance never masks them.
+  if(reviewStep&&qualityIssues.length && ["needs_create","verified_existing"].includes(reviewStep.state)){
     reviewStep.state="hold_quality_gate";
     reviewStep.safeEditRequest=null;
   }

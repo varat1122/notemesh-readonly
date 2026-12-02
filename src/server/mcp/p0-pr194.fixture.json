@@ -1,0 +1,43 @@
+{
+  "producer": "f7c9b0f415492c281939397cfd3fb393604d79d0",
+  "fixtureMode": "Exact original renderer and M5.4 input binding; synthetic; preview only",
+  "input": {
+    "domain": "company",
+    "entities": [
+      "NVDA"
+    ],
+    "topic": "Synthetic PR194 selected-source replay fixture",
+    "sourceKind": "archived_chat",
+    "inputFormat": "text",
+    "sourceChat": "Micro 251026",
+    "extractedText": "Synthetic PR194 issuer observation: FY27 research revenue USD 3.2bn. Not investment evidence.",
+    "completedAnalysis": "## สรุป\nข้อมูลสมมติสำหรับระบบทดสอบ ไม่ใช้ปรับ Thesis.",
+    "contentTypes": [
+      "reported_fact"
+    ],
+    "sourceChannel": "archived_chat",
+    "originalDocumentAccess": "not_obtained",
+    "researchReview": {
+      "headlineTh": "ทดสอบข้อมูล NVIDIA สำหรับระบบ",
+      "whatChangedTh": "ข้อมูลสมมติ ไม่มีเหตุการณ์จริง",
+      "mechanismTh": "ยังไม่มีหลักฐานด้านรายได้และกำไร",
+      "thesisImplicationTh": "ไม่เปลี่ยน Thesis",
+      "counterEvidenceTh": "ยังไม่ตรวจหลักฐานต้นฉบับ",
+      "requiredEvidenceTh": "ต้องตรวจข้อมูลบริษัทก่อนใช้จริง"
+    }
+  },
+  "notes": [
+    {
+      "path": "00_Inbox/ChatGPT/Investment Intake - IN-4EC12E229B850719.md",
+      "operationId": "ICW-5b6b5635004b10c60812978f4748b26c",
+      "sha256": "41ae96ea82fcd6e1c9abc05aff7ba376537508e49d4493df270b87af23cdb935",
+      "content": "---\ntype: investment_source_intake\nsource_type: user_supplied\nverification: not_reverified\nstatus: user_input_not_publisher_verified\nintake_id: \"IN-4EC12E229B850719\"\nsource_chat: \"Micro 251026\"\nsource_kind: \"archived_chat\"\ninput_format: \"text\"\nsource_language: null\nattributed_publisher: null\nsource_url: null\nevent_date: null\npublished_at: null\nattachment_status: \"not_verified\"\nattachment_path: null\nselected_text_sha256: ae894d8d5bd886d7fb3a1dad7507c24dff710429ea7ccb73e50302e7445114ff\nverified_original_byte_sha256: null\nsource_text_sha256: ae894d8d5bd886d7fb3a1dad7507c24dff710429ea7ccb73e50302e7445114ff\n---\n\n# Attributed User Source — IN-4EC12E229B850719\n\nSource token: InvestmentIntake4EC12E229B850719\n\n## Selected user-supplied investment text (original language)\n\n```text\nSynthetic PR194 issuer observation: FY27 research revenue USD 3.2bn. Not investment evidence.\n```\n\n## Evidence boundary\n\nThe submitted text and attribution are preserved, but issuer/broker authenticity and claim truth were not independently verified by this receipt.\n"
+    },
+    {
+      "path": "10_Knowledge/Company Research/Investment Review - NVDA - IN-4EC12E229B850719.md",
+      "operationId": "ICW-deef9ccac17d97d82d3601a230c2caa5",
+      "sha256": "fb8b08517c6d2344d16ae875819e77fd9be144062ccf8d4a336e05fb17de5eb8",
+      "content": "---\ntype: investment_research_review\nsource_type: chatgpt_analysis\nverification: not_reverified\nstatus: analyst_review_not_user_endorsed\nintake_id: \"IN-4EC12E229B850719\"\nsource_chat: \"Micro 251026\"\nsource_kind: \"archived_chat\"\nattributed_publisher: null\nsource_channel: \"archived_chat\"\nattributed_origin: null\noriginal_document_access: \"not_obtained\"\nevent_date: null\npublished_at: null\nreview_scope: \"company\"\ncontent_types: [\"reported_fact\"]\ncompany_hubs: [\"01_Companies/NVDA.md\"]\nindustry_hubs: []\noriginal_source_path: \"00_Inbox/ChatGPT/Investment Intake - IN-4EC12E229B850719.md\"\n---\n\n# Investment Review — NVDA — IN-4EC12E229B850719\n\nSource token: InvestmentIntake4EC12E229B850719\n\n## Source provenance\n\n- Selected source record: [[00_Inbox/ChatGPT/Investment Intake - IN-4EC12E229B850719]]\n- Original publication/source authentication: not verified by this workflow\n- Event date: unknown; publication date: unknown\n\n## Research analysis (AI interpretation; not approved Thesis)\n\n# ทดสอบข้อมูล NVIDIA สำหรับระบบ\n\n## What Changed / New vs Known\n\nข้อมูลสมมติ ไม่มีเหตุการณ์จริง\n\n## Fundamental / Macro Mechanism\n\nยังไม่มีหลักฐานด้านรายได้และกำไร\n\n## Thesis & Valuation Implication\n\nไม่เปลี่ยน Thesis\n\n## Counter-evidence\n\nยังไม่ตรวจหลักฐานต้นฉบับ\n\n## Required Evidence / What to Watch\n\nต้องตรวจข้อมูลบริษัทก่อนใช้จริง\n\n\n## Canonical knowledge links\n\n- [[01_Companies/NVDA]] — primary_subject, caller-declared\n\n## Ingestion safety\n\n- Linked companies are not independent new events or verified customer/supplier relationships.\n- This note does not change Current Thesis, Evidence Register, Portfolio or Company Evolution Timeline.\n- Duplicate, pricing, market expectation and broker versions still require original-source adjudication.\n"
+    }
+  ]
+}

@@ -18,7 +18,7 @@ process.env.SAFE_EDIT_SINGLE_WRITER="1";
 process.env.ENCRYPTION_KEY??=Buffer.alloc(32,5).toString("base64");
 const readAccess:McpAccess={read:true,write:false,label:"oauth:m53-read",scopes:["vault:read"]};
 const editAccess:McpAccess={read:true,write:false,label:"oauth:m53-edit",scopes:["vault:read","vault:edit"]};
-const news={domain:"industry",entities:["SK hynix","Micron"],themes:["Memory"],
+const news={domain:"industry",acquisitionChannel:"user_submitted",entities:["SK hynix","Micron"],themes:["Memory"],
   entityRoles:[{entity:"SK hynix",role:"covered_company"},{entity:"Micron",role:"covered_company"}],
   contentTypes:["analyst_opinion","industry_data"],
   topic:"Synthetic HBM4 investor comment",sourceKind:"broker_research",inputFormat:"screenshot",

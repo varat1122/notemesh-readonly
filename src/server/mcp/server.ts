@@ -7,7 +7,7 @@ import { assertResearchSelection, exclusionRanges, ResearchSelectionError } from
 import { PDF_RESEARCH_PROFILE_ENV, PDF_RESEARCH_COMPONENT_STATES, PDF_PAGE_REVIEW_STATES, resolveResearchInputPolicy, assessDeclaredPdfReadingCoverage } from "../research-input-policy";
 import { auditVaultKnowledgeIndex } from "../vault/investment-knowledge-inventory";
 import { reviewInvestmentClaim, type Domain } from "../vault/investment-claim-review";
-import { planInvestmentWriteback, type WritebackInput } from "../vault/investment-writeback-router";
+import { planInvestmentWriteback, acquisitionChannels, contentRepresentations, originalDocumentAccesses, type WritebackInput } from "../vault/investment-writeback-router";
 import {planDuplicateSourceLinkM56} from "../vault/event-review-relation-m56";
 import {discoverNearDuplicateSourcesM56,planReviewRevisionM56} from "../vault/review-discovery-m56";
 import {planPdfCoverageM57} from "../vault/pdf-coverage-m57";
@@ -392,6 +392,11 @@ export function createMcpServer(access: McpAccess, req: RequestInfo = {}): McpSe
         topic:z.string().min(1).max(250).describe("Short source topic; may be in Thai, English, or any language"),
         inputFormat:z.enum(["text","screenshot","pdf","mixed"]).describe("User material actually received; screenshot/PDF binary is NOT automatically preserved"),
         sourceKind:z.enum(["broker_research","issuer_release","regulatory_filing","news_media","user_commentary","archived_chat","social_repost","industry_research","official_macro","unknown"]).describe("Attributed genre, not independent primary verification; social repost is not original broker/issuer research"),
+        acquisitionChannel:z.enum(acquisitionChannels).optional().describe("How the selected text was acquired; omission is unknown, never inferred from publisher or genre. Declared, not verified."),
+        contentRepresentation:z.enum(contentRepresentations).optional().describe("Representation of selected text, separate from document access; paraphrase is not a verbatim publisher extract. Declared, not certified."),
+        originalDocumentAccess:z.enum(originalDocumentAccesses).optional().describe("Declared access to the underlying document, not proof of original bytes or verbatim extraction"),
+        sourceChannel:z.string().max(80).optional().describe("Declared publication channel, separate from acquisition origin"),
+        attributedOrigin:z.string().max(160).optional().describe("Attributed original publisher/source, not independently authenticated"),
         extractedText:z.string().min(1).max(12000).describe("Faithful model-extracted/user-supplied text; preserve original language, mark illegible or omitted parts rather than invent"),
         sourceLanguage:z.string().max(35).nullable().optional().describe("Language declared by the caller, not automatically detected or translated"),
         sourceUrl:z.string().max(1000).nullable().optional().describe("Actual cited source page URL if supplied; never fabricate an original broker PDF"),

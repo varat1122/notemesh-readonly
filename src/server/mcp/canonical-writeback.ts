@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { exclusionRanges, selectedWriteback } from "../research-minimization";
 import { z } from "zod";
-import { planInvestmentWriteback } from "../vault/investment-writeback-router";
+import { planInvestmentWriteback, acquisitionChannels, contentRepresentations, originalDocumentAccesses } from "../vault/investment-writeback-router";
 import { apply, preview, status, writtenOperationFor } from "../safe-edit/engine";
 import { withPausedSync } from "../safe-edit/sync";
 
@@ -33,7 +33,9 @@ const canonicalBaseSchema = z.object({
   }).strict().optional(),
   sourceChannel:z.string().max(80).optional(),
   attributedOrigin:z.string().max(160).optional(),
-  originalDocumentAccess:z.enum(["full_original","excerpt_only","not_obtained"]).optional(),
+  originalDocumentAccess:z.enum(originalDocumentAccesses).optional(),
+  acquisitionChannel:z.enum(acquisitionChannels).optional().describe("How the selected text was acquired; omission is unknown, never inferred from publisher or genre. Declared, not verified."),
+  contentRepresentation:z.enum(contentRepresentations).optional().describe("Representation of selected text, separate from document access; paraphrase is not a verbatim publisher extract. Declared, not certified."),
   captureOnly: z.boolean().optional(),
   sourceLanguage: z.string().max(35).nullable().optional(),
   sourceUrl: z.string().max(1000).nullable().optional(),

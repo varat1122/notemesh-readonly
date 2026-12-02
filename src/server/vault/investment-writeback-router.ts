@@ -20,12 +20,21 @@ import {selectedWriteback, type ExclusionRanges} from "../research-minimization"
 
 export type IntakeFormat = "text"|"screenshot"|"pdf"|"mixed";
 export type IntakeSource = "broker_research"|"issuer_release"|"regulatory_filing"|"news_media"|"user_commentary"|"archived_chat"|"social_repost"|"industry_research"|"official_macro"|"unknown";
+// Reuse RQ-2 FIX A's acquisition vocabulary. These are declarations, not
+// publisher/claim verification, and are deliberately excluded from M5.6 identity.
+export const acquisitionChannels = ["user_submitted","assistant_retrieved","connected_provider","historical_archive","unknown"] as const;
+export type AcquisitionChannel = typeof acquisitionChannels[number];
+export const contentRepresentations = ["verbatim_text","verbatim_excerpt","transcription","paraphrase","unknown"] as const;
+export type ContentRepresentation = typeof contentRepresentations[number];
+export const originalDocumentAccesses = ["full_original","excerpt_only","text_transcription","not_obtained"] as const;
 export interface WritebackInput {
   domain:Domain;
   entities:string[];
   topic:string;
   inputFormat:IntakeFormat;
   sourceKind:IntakeSource;
+  acquisitionChannel?:AcquisitionChannel;
+  contentRepresentation?:ContentRepresentation;
   extractedText:string;
   excludedRanges?:ExclusionRanges;
   sourceLanguage?:string|null;
@@ -51,7 +60,7 @@ export interface WritebackInput {
   researchReview?:ThaiResearchReview;
   sourceChannel?:string;
   attributedOrigin?:string;
-  originalDocumentAccess?:"full_original"|"excerpt_only"|"not_obtained";
+  originalDocumentAccess?:typeof originalDocumentAccesses[number];
   /** M5.6: an existing Source receipt must be proven against original bytes and chronology. */
   existingIntakeId?:string;
 }
@@ -183,6 +192,14 @@ function sourceEventCandidates(issuers:string[],sourceUrl:string|null|undefined,
 
 export function planInvestmentWriteback(submitted:WritebackInput):WritebackPlan{
   const input=selectedWriteback(submitted);
+  // Direct planner callers must obey the same declared enums as both MCP routes.
+  // Do not insert defaults into the payload: historical binding bytes stay intact.
+  if(input.acquisitionChannel!==undefined&&!acquisitionChannels.includes(input.acquisitionChannel))
+    throw Error("Invalid acquisitionChannel");
+  if(input.contentRepresentation!==undefined&&!contentRepresentations.includes(input.contentRepresentation))
+    throw Error("Invalid contentRepresentation");
+  if(input.originalDocumentAccess!==undefined&&!originalDocumentAccesses.includes(input.originalDocumentAccess))
+    throw Error("Invalid originalDocumentAccess");
   if(!input.entities.length||input.entities.length>6||input.entities.some(x=>T(x).length<1||x.length>120))
     throw Error("Provide 1-6 nonempty declared entities or domains, never infer an issuer from co-mentions");
   if(!T(input.topic)||input.topic.length>250)throw Error("topic must be 1-250 characters");
