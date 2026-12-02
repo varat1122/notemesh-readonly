@@ -743,6 +743,20 @@ describe("KME targeted remediation (enhanced read-only context pack)",()=>{
     expect(text).toMatch(new RegExp("Attribution readback HOLD [^\\n]*"+escapeRe(reviewAt("AMD",drift))));
   },60_000);
 
+  it("remaining P1: declared metadata never routes a canonical Review named for another issuer into the requested issuer scope",async()=>{
+    const {add,build}=await kmeVault();
+    const [own,other]=["IN-8888888888888881","IN-8888888888888882"];
+    add(reviewAt("AMD",own),review("AMD",own,{analysis:["AMD Helios rack interconnect roadmap; consistent AMD review."]}));
+    // Filename subject NVDA; indexed metadata names AMD (company and hub).
+    add(reviewAt("NVDA",other),review("NVDA",other,{hubs:["01_Companies/AMD.md"],
+      analysis:["AMD Helios rack interconnect roadmap versus NVDA NVLink; AMD Helios rack interconnect detail."]}).replace("---\n","---\ncompany: \"AMD\"\n"));
+    const p=build({question:"AMD Helios rack interconnect roadmap",issuers:["AMD"],maxNotes:16,maxChars:18000},ENH);
+    const paths=p.items.map(x=>x.path);
+    expect(paths).toContain(reviewAt("AMD",own));
+    expect(paths).not.toContain(reviewAt("NVDA",other));
+    expect(pointers(p)).toMatch(new RegExp("filename subject NVDA is outside the requested issuers[^\\n]*"+escapeRe(reviewAt("NVDA",other))));
+  },60_000);
+
   it("residual P2-c: reference-style links and definitions are link-only; substantive risk text beside a reference link still counts",async()=>{
     const {add,build}=await kmeVault();
     const [refOnly,real]=["IN-6666666666666661","IN-6666666666666662"];

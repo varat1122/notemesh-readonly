@@ -477,7 +477,6 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
     return fmCache.get(path)!;
   };
   const kme=enhanced&&issuers.length?discoverIssuerEvidence(issuers,pool,fmOf):null;
-  const lexicalReviews=new Map<string,Attribution>();
   const saturated:string[]=[];
   const searchTerms = [...new Set([...issuers,...topicTerms(req.industry||""),...terms(question)])].slice(0,12);
   const failed: string[] = [];
@@ -528,20 +527,25 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
           const t=declaredIssuers(fmOf(h.path)??{}).find(x=>issuers.includes(x));
           if(t){kme.attributed.set(h.path,{issuer:t,via:"declared_metadata",family:familyOf(h.path)});pool.set(h.path,0);}
         }
-        // Enhanced: every canonical Review of a requested issuer, however it is
-        // found, must agree with its filename subject. One that contradicts it
-        // is never admitted; one admitted lexically beyond the bounded
-        // discovery set is read back at selection like a discovered one.
+        // Enhanced: a canonical Review is scoped by its filename subject before
+        // declared metadata can route it, and must agree with that subject in
+        // the index; selection reads every admitted one back (below).
         if(kme){
           const canonical=ISSUER_REVIEW.exec(h.path);
-          if(canonical&&issuers.includes(canonical[1])&&!kme.attributed.has(h.path)){
+          if(canonical&&!kme.attributed.has(h.path)){
             if(kme.conflicted.has(h.path))continue;
+            if(!issuers.includes(canonical[1])){
+              if(namedIssuers(h.path).some(t=>issuers.includes(t))){
+                kme.conflicted.add(h.path);
+                kme.notes.push(`Canonical Review filename subject ${canonical[1]} is outside the requested issuers; its indexed metadata does not route it into scope: ${h.path}; not admitted through lexical search.`);
+              }
+              continue;
+            }
             if(reviewConflict(fmOf(h.path)??{},canonical[1])){
               kme.conflicted.add(h.path);
               kme.notes.push(`Issuer Review declares a different issuer than its filename subject ${canonical[1]}: ${h.path}; not admitted through lexical search.`);
               continue;
             }
-            lexicalReviews.set(h.path,{issuer:canonical[1],via:"canonical_review",family:canonical[2]});
           }
         }
         const role=roleOf(h.path);
@@ -690,7 +694,10 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
   const familySelected=new Map<string,string[]>();
   for (const row of rank) {
     const isReserved=reserved.has(row.path);
-    const attribution=kme?.attributed.get(row.path),identity=attribution??lexicalReviews.get(row.path);
+    // Enhanced: every canonical Review, whatever its discovery route, carries
+    // its filename identity into the physical readback below.
+    const attribution=kme?.attributed.get(row.path),canonical=kme?ISSUER_REVIEW.exec(row.path):null;
+    const identity:Attribution|undefined=attribution??(canonical?{issuer:canonical[1],via:"canonical_review",family:canonical[2]}:undefined);
     if (row.role==="archive" && !allowArchived) {omitted.push(row.path);continue;}
     // One selected item per legacy submission family; the reserved member wins.
     const sibling=attribution&&LEGACY_INBOX.test(row.path)?
@@ -714,6 +721,7 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
         const hold=JSON.stringify(physical)!==JSON.stringify(fmOf(row.path)??{})?"indexed/physical metadata mismatch":
           typeof physical.intake_id==="string"&&identity.family.startsWith("IN-")&&physical.intake_id!==identity.family?"intake id differs from path lineage":
           identity.via==="declared_metadata"&&!declaredIssuers(physical).includes(identity.issuer)?"declared issuer no longer present":
+          identity.via==="canonical_review"&&!issuers.includes(identity.issuer)?"filename subject outside the requested issuers":
           identity.via==="canonical_review"&&reviewConflict(physical,identity.issuer)?"declares a different issuer than its filename subject":
           identity.from?linkHold(identity,row.path):null;
         if(hold){heldPaths.add(row.path);lineageHolds.push(`Attribution readback HOLD (${hold}; not selected, issuer identity not asserted): ${row.path}`);if(isReserved)pending--;continue;}
