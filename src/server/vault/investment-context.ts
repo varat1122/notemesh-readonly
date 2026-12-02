@@ -3,7 +3,7 @@ import { searchVault } from "./queries";
 import { db } from "../db";
 import { readNote } from "./notes";
 import { resolveNotePath } from "./paths";
-import { splitFrontmatter } from "./markdown";
+import { extractStructure, splitFrontmatter } from "./markdown";
 import { inspectCanonicalKnowledgeMetadata, type SchemaInspection } from "./investment-knowledge-schema";
 
 export type Focus = "earnings" | "broker" | "tam" | "macro" | "thesis" | "general";
@@ -319,9 +319,15 @@ function substantiveExcerpt(raw:string,search:string[],max:number):Excerpt&{coun
   const isHeading=(i:number)=>/^\s{0,3}#{1,6}\s/.test(lines[i]);
   const isContent=(i:number)=>!isHeading(i)&&/[\p{L}\p{N}]/u.test(lines[i]);
   // Counter-evidence counts only substantive text: a wiki link, Markdown link
-  // or bare URL is a pointer, not visible counter-evidence.
-  const isSubstantive=(i:number)=>isContent(i)&&
-    (lines[i].replace(/\[\[[^\]]*\]\]|\[[^\]]*\]\([^)]*\)|https?:\/\/\S+/g," ").match(/[\p{L}\p{N}]/gu)||[]).length>=8;
+  // (inline, or a reference to a defined label), a link reference definition
+  // or a bare URL is a pointer, not visible counter-evidence.
+  const label=(s:string)=>s.trim().toLowerCase().replace(/\s+/g," ");
+  const REF_DEF=/^ {0,3}\[([^\]]+)\]:\s*\S/;
+  const defined=new Set(lines.map(s=>REF_DEF.exec(s)?.[1]).filter((x):x is string=>!!x).map(label));
+  const isSubstantive=(i:number)=>isContent(i)&&!REF_DEF.test(lines[i])&&
+    (lines[i].replace(/\[\[[^\]]*\]\]|\[[^\]]*\]\([^)]*\)|https?:\/\/\S+/g," ")
+      .replace(/\[([^\]]*)\](?:\[([^\]]*)\])?/g,(m,text:string,ref?:string)=>defined.has(label(ref||text))?" ":m)
+      .match(/[\p{L}\p{N}]/gu)||[]).length>=8;
   const sections:{start:number;end:number;score:number;counter:boolean}[]=[];
   for(let s=bodyStart,i=bodyStart+1;i<=end;i++){
     if(i<end&&!isHeading(i))continue;
@@ -471,6 +477,7 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
     return fmCache.get(path)!;
   };
   const kme=enhanced&&issuers.length?discoverIssuerEvidence(issuers,pool,fmOf):null;
+  const lexicalReviews=new Map<string,Attribution>();
   const saturated:string[]=[];
   const searchTerms = [...new Set([...issuers,...topicTerms(req.industry||""),...terms(question)])].slice(0,12);
   const failed: string[] = [];
@@ -521,9 +528,22 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
           const t=declaredIssuers(fmOf(h.path)??{}).find(x=>issuers.includes(x));
           if(t){kme.attributed.set(h.path,{issuer:t,via:"declared_metadata",family:familyOf(h.path)});pool.set(h.path,0);}
         }
-        // Enhanced: a Review that contradicts its own filename subject is not
-        // re-admitted through ordinary lexical discovery either.
-        if(kme?.conflicted.has(h.path))continue;
+        // Enhanced: every canonical Review of a requested issuer, however it is
+        // found, must agree with its filename subject. One that contradicts it
+        // is never admitted; one admitted lexically beyond the bounded
+        // discovery set is read back at selection like a discovered one.
+        if(kme){
+          const canonical=ISSUER_REVIEW.exec(h.path);
+          if(canonical&&issuers.includes(canonical[1])&&!kme.attributed.has(h.path)){
+            if(kme.conflicted.has(h.path))continue;
+            if(reviewConflict(fmOf(h.path)??{},canonical[1])){
+              kme.conflicted.add(h.path);
+              kme.notes.push(`Issuer Review declares a different issuer than its filename subject ${canonical[1]}: ${h.path}; not admitted through lexical search.`);
+              continue;
+            }
+            lexicalReviews.set(h.path,{issuer:canonical[1],via:"canonical_review",family:canonical[2]});
+          }
+        }
         const role=roleOf(h.path);
         const scopedIssuerNames=namedIssuers(h.path);
         if(issuers.length && scopedIssuerNames.length &&
@@ -626,6 +646,29 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
   // Review reads back, keeps its filename issuer and still carries the
   // specific relationship (declared same-intake Source or wiki link).
   const reviewState=new Map<string,{raw:string|null;reason:string|null}>();
+  // A historical link proves lineage only as a live-text wiki link of the
+  // CURRENT Review, read by the vault's structure parser (no code spans, fenced
+  // or indented code, or comments; a backslash-escaped bracket is literal
+  // text), that the indexer's stored resolution maps to this Source, written
+  // as its exact path or as a file name no other indexed file shares.
+  let baseCounts:Map<string,number>|null=null;
+  const provesLink=(from:string,body:string,target:string)=>{
+    const live=extractStructure(body.replace(/\\[\\[]/g,m=>m==="\\["?"  ":m)).links;
+    const resolved=db().prepare("SELECT resolved_path AS r FROM links WHERE source_path=? AND target=?");
+    return live.some(w=>{
+      if((resolved.get(from,w) as {r:string|null}|undefined)?.r!==target)return false;
+      const n=w.replace(/\\/g,"/").normalize("NFC").toLowerCase(),t=target.toLowerCase();
+      if(n===t||`${n}.md`===t)return true;
+      if(n.includes("/"))return false;
+      if(!baseCounts){
+        baseCounts=new Map();
+        for(const {p} of db().prepare("SELECT path AS p FROM notes UNION ALL SELECT path AS p FROM attachments").all() as {p:string}[]){
+          const b=p.split("/").pop()!.toLowerCase();baseCounts.set(b,(baseCounts.get(b)||0)+1);
+        }
+      }
+      return (baseCounts.get(n)||0)+(n.endsWith(".md")?0:baseCounts.get(`${n}.md`)||0)===1;
+    });
+  };
   const linkHold=(a:Attribution,target:string):string|null=>{
     const from=a.from!;
     let state=reviewState.get(from);
@@ -641,14 +684,13 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
     if(state.reason)return `linking Review ${from} ${state.reason}`;
     if(a.via==="review_source_link")
       return (splitFrontmatter(state.raw!).data as Record<string,unknown>).original_source_path===target?null:`linking Review ${from} no longer declares this Source`;
-    const stem=target.replace(/\.md$/,""),base=stem.split("/").pop();
-    return [...state.raw!.matchAll(/\[\[([^\]|#]+)/g)].some(m=>{const l=m[1].trim().replace(/\.md$/,"");return l===stem||l===base;})?
-      null:`linking Review ${from} no longer links this Source`;
+    return provesLink(from,splitFrontmatter(state.raw!).body,target)?null:
+      `linking Review ${from} no longer links this Source (no live-text wiki link resolving unambiguously to it)`;
   };
   const familySelected=new Map<string,string[]>();
   for (const row of rank) {
     const isReserved=reserved.has(row.path);
-    const attribution=kme?.attributed.get(row.path);
+    const attribution=kme?.attributed.get(row.path),identity=attribution??lexicalReviews.get(row.path);
     if (row.role==="archive" && !allowArchived) {omitted.push(row.path);continue;}
     // One selected item per legacy submission family; the reserved member wins.
     const sibling=attribution&&LEGACY_INBOX.test(row.path)?
@@ -667,13 +709,13 @@ export function buildInvestmentContextPack(req: Input, opts: Options = {}): Pack
       const raw=readNote(row.path).content;
       // Enhanced: attribution is asserted only if the physical note still
       // carries the indexed metadata/lineage it was attributed from.
-      if(attribution){
+      if(identity){
         const physical=splitFrontmatter(raw).data as Record<string,unknown>;
         const hold=JSON.stringify(physical)!==JSON.stringify(fmOf(row.path)??{})?"indexed/physical metadata mismatch":
-          typeof physical.intake_id==="string"&&attribution.family.startsWith("IN-")&&physical.intake_id!==attribution.family?"intake id differs from path lineage":
-          attribution.via==="declared_metadata"&&!declaredIssuers(physical).includes(attribution.issuer)?"declared issuer no longer present":
-          attribution.via==="canonical_review"&&reviewConflict(physical,attribution.issuer)?"declares a different issuer than its filename subject":
-          attribution.from?linkHold(attribution,row.path):null;
+          typeof physical.intake_id==="string"&&identity.family.startsWith("IN-")&&physical.intake_id!==identity.family?"intake id differs from path lineage":
+          identity.via==="declared_metadata"&&!declaredIssuers(physical).includes(identity.issuer)?"declared issuer no longer present":
+          identity.via==="canonical_review"&&reviewConflict(physical,identity.issuer)?"declares a different issuer than its filename subject":
+          identity.from?linkHold(identity,row.path):null;
         if(hold){heldPaths.add(row.path);lineageHolds.push(`Attribution readback HOLD (${hold}; not selected, issuer identity not asserted): ${row.path}`);if(isReserved)pending--;continue;}
       }
       let excerpt:Excerpt;

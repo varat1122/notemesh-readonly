@@ -697,6 +697,71 @@ describe("KME targeted remediation (enhanced read-only context pack)",()=>{
     expect(pointers(p)).toMatch(new RegExp("contains only links[^\\n]*"+escapeRe(reviewAt("BE",id))));
   },60_000);
 
+  // Final residuals on af3e0dc: P1 (link proof; every canonical Review route) and P2-c (reference links).
+  it("residual P1: only a live wiki link resolving to exactly this Source proves lineage; code, escaped, commented or ambiguous links hold",async()=>{
+    const {add,build}=await kmeVault();
+    const id="IN-5555555555555555",[live,code,esc,cmt,amb]=["01","02","03","04","05"].map(n=>`IN-55555555555555${n}`);
+    add(intake(id),source(id,["AMD MI400 rack guidance repost."]));
+    for(const s of [live,code,esc,cmt,amb])add(intake(s),source(s,[`AMD MI400 rack guidance earlier repost ${s}.`]));
+    add(`00_Inbox/ChatGPT/Repost archive/Investment Intake - ${amb}.md`,"# Copy\n\nArchived copy with the same file name.");
+    const stem=(s:string)=>intake(s).replace(/\.md$/,"");
+    const linking={event:"2026-12-01",analysis:["AMD MI400 rack guidance review citing earlier reposts."],
+      links:["01_Companies/AMD",stem(live),stem(code),stem(esc),stem(cmt),`Investment Intake - ${amb}`]};
+    add(reviewAt("AMD",id),review("AMD",id,linking));
+    // After indexing, same metadata: three historical links survive only as
+    // syntax examples (inline code, escaped, HTML comment); the index is stale.
+    fs.writeFileSync(path.join(vault,reviewAt("AMD",id)),review("AMD",id,{...linking,
+      links:["01_Companies/AMD",stem(live),`Investment Intake - ${amb}`],
+      analysis:[...linking.analysis,"Syntax example: `[["+stem(code)+"]]`",`Escaped example: \\[[${stem(esc)}]]`,`<!-- [[${stem(cmt)}]] -->`]}));
+    const p=build({question:"AMD MI400 rack guidance review",issuers:["AMD"],maxNotes:16,maxChars:18000},ENH);
+    const paths=p.items.map(x=>x.path),text=pointers(p);
+    expect(paths).toContain(reviewAt("AMD",id));
+    expect(paths).toContain(intake(live));
+    for(const s of [code,esc,cmt,amb]){
+      expect(paths).not.toContain(intake(s));
+      expect(text).toMatch(new RegExp("Attribution readback HOLD \\(linking Review [^\\n]*no longer links this Source[^\\n]*"+escapeRe(intake(s))));
+    }
+  },60_000);
+
+  it("residual P1: a canonical Review beyond the bounded discovery set enters through lexical search only with a consistent current subject",async()=>{
+    const {add,build}=await kmeVault();
+    // Non-canonical notes under the Review prefix fill the bounded discovery window.
+    for(let i=0;i<24;i++)add(`10_Knowledge/Company Research/Investment Review - AMD - A${String(i).padStart(2,"0")}.md`,`# Filler ${i}\n\nUnrelated placeholder note ${i}.`);
+    const [ok,conflict,drift]=["IN-7777777777777771","IN-7777777777777772","IN-7777777777777773"];
+    add(reviewAt("AMD",ok),review("AMD",ok,{analysis:["AMD chiplet packaging yield ramp; substrate capacity, consistent review."]}));
+    add(reviewAt("AMD",conflict),review("AMD",conflict,{hubs:["01_Companies/NVDA.md"],analysis:["AMD-named file whose declared hub is NVDA; chiplet packaging yield ramp."]}));
+    const later={analysis:["AMD chiplet packaging yield ramp; review later re-pointed."]};
+    add(reviewAt("AMD",drift),review("AMD",drift,later));
+    fs.writeFileSync(path.join(vault,reviewAt("AMD",drift)),review("AMD",drift,{...later,hubs:["01_Companies/NVDA.md"]}));
+    const p=build({question:"AMD chiplet packaging yield ramp",issuers:["AMD"],maxNotes:16,maxChars:18000},ENH);
+    const paths=p.items.map(x=>x.path),text=pointers(p);
+    expect(text).toMatch(/Issuer canonical Review discovery reached its bound \(24\) for AMD/);
+    expect(paths).toContain(reviewAt("AMD",ok));
+    expect(paths).not.toContain(reviewAt("AMD",conflict));
+    expect(paths).not.toContain(reviewAt("AMD",drift));
+    expect(text).toMatch(new RegExp("declares a different issuer than its filename subject AMD: "+escapeRe(reviewAt("AMD",conflict))));
+    expect(text).toMatch(new RegExp("Attribution readback HOLD [^\\n]*"+escapeRe(reviewAt("AMD",drift))));
+  },60_000);
+
+  it("residual P2-c: reference-style links and definitions are link-only; substantive risk text beside a reference link still counts",async()=>{
+    const {add,build}=await kmeVault();
+    const [refOnly,real]=["IN-6666666666666661","IN-6666666666666662"];
+    const refNote=review("BE",refOnly,{analysis:["BE fuel cell permit analysis; its risk section holds reference links only."],
+      counter:["- [Bear case][risk-note]","- [Downside memo][]","- [risk-note]","","[risk-note]: 10_Knowledge/Company Research/BE bear case.md","[downside memo]: https://example.invalid/memo \"Downside memo\""]});
+    add(reviewAt("BE",refOnly),refNote);
+    add(reviewAt("BE",real),review("BE",real,{analysis:["BE fuel cell permit analysis with a substantive risk section."],
+      counter:["- Permit delays could push 40% of 2027 deployments into 2028; see [Bear case][risk-note].","","[risk-note]: 10_Knowledge/Company Research/BE bear case.md"]}));
+    const p=build({question:"BE fuel cell permit risk",issuers:["BE"],maxNotes:10,maxChars:12000},ENH);
+    const a=p.items.find(x=>x.path===reviewAt("BE",refOnly)),b=p.items.find(x=>x.path===reviewAt("BE",real));
+    expect(a).toBeDefined();expect(b).toBeDefined();
+    expect(a!.excerpt).toContain("[Bear case][risk-note]");
+    expect(a!.counterEvidenceExcerptIncluded).toBe(false);
+    const heading=refNote.split("\n").indexOf("## Counter-evidence / ความเสี่ยง")+1;
+    expect(pointers(p)).toContain(`contains only links, no substantive text (coverage incomplete; follow the linked notes): ${reviewAt("BE",refOnly)} (source line ${heading})`);
+    expect(b!.counterEvidenceExcerptIncluded).toBe(true);
+    expect(b!.excerpt).toContain("Permit delays could push 40% of 2027 deployments into 2028");
+  },60_000);
+
   it("enhanced mode keeps macro country isolation and draft trust labels",async()=>{
     const build=await fixture();
     await addExtra("10_Knowledge/Macro and Markets/2026-10 - Vietnam GDP.md","# Vietnam GDP macro growth\nVietnam policy, GDP and central bank liquidity.");
