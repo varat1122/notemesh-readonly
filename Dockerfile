@@ -6,6 +6,7 @@ RUN corepack enable && apt-get update && apt-get install -y --no-install-recomme
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 # The root postinstall runs this patch during dependency installation.
 COPY scripts/patch-oauth-refresh-scopes.mjs ./scripts/patch-oauth-refresh-scopes.mjs
+COPY patches/mapbox-node-pre-gyp-2.0.3.patch ./patches/mapbox-node-pre-gyp-2.0.3.patch
 RUN pnpm install --frozen-lockfile
 COPY . .
 RUN node scripts/patch-oauth-refresh-scopes.mjs
