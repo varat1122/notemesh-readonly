@@ -85,7 +85,7 @@ export const canonicalApplySchema = z.object({
 }).strict();
 
 function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
-  const plan = planInvestmentWriteback(input);
+  const plan = planInvestmentWriteback(input,actor);
   const workflow = plan.safeEditWorkflow;
   if(!workflow) throw Error("No canonical Safe Edit recipe; sourceChat and analysis/capture mode are required");
   // M5.5 applies to every canonical Safe Edit Review, including older callers
@@ -124,6 +124,14 @@ function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
   return {plan,workflow};
 }
 
+function ownSourceResume(plan:ReturnType<typeof planInvestmentWriteback>,workflow:NonNullable<ReturnType<typeof planInvestmentWriteback>["safeEditWorkflow"]>) {
+  const pending=workflow.steps.filter(s=>s.state==="needs_create");
+  return plan.sourceIdentity.mode==="explicit_existing" &&
+    plan.sourceEventReview.status==="possible_same_source_event_candidates" &&
+    workflow.steps.find(s=>s.kind==="source_intake")?.state==="verified_existing" &&
+    pending.length===1 && pending[0].kind==="canonical_review";
+}
+
 export function prepareCanonicalWriteback(raw:unknown,actor:string) {
   const submitted=canonicalInputSchema.parse(raw);
   const input=selectedWriteback(submitted);
@@ -132,7 +140,7 @@ export function prepareCanonicalWriteback(raw:unknown,actor:string) {
   for(const step of workflow.steps) {
     if(step.state!=="needs_create")continue;
     if(!step.safeEditRequest) throw Error("Missing add-only recipe");
-    const p=preview(step.safeEditRequest,actor);
+    const p=preview(step.safeEditRequest,actor,ownSourceResume(plan,workflow));
     if(!p.previewToken) throw Error("Safe Edit did not issue a fresh preview token");
     previews.push({kind:step.kind,expectedSha256:step.expectedSha256,...p});
   }
@@ -164,12 +172,33 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
   }
   const receipts:unknown[]=[];
   let interrupted:string|null=null;
+  const savedSource=workflow.steps.find(s=>s.kind==="source_intake");
+  const resumingOwnSource=ownSourceResume(plan,workflow);
   if(pending.length) {
     try {
       await withPausedSync(()=>{
         for(const step of pending) {
           const a=args.authorizations.find(x=>x.operationId===step.receiptKey)!;
-          try {receipts.push(apply(a,actor));}
+          try {
+            // Recheck the exact exception after Sync pause, while the existing
+            // Safe Edit writer lock is held. Never reuse a stale own-source
+            // exemption if receipt, source, candidates or Review bytes change.
+            const revalidate=resumingOwnSource?()=>{
+              const fresh=planned(args.input,actor);
+              const source=fresh.workflow.steps.find(s=>s.kind==="source_intake");
+              const next=fresh.workflow.steps.find(s=>s.kind==="canonical_review");
+              const event=fresh.plan.sourceEventReview;
+              if(fresh.plan.planId!==plan.planId || fresh.plan.sourceIdentity.mode!=="explicit_existing" ||
+                event.status!=="possible_same_source_event_candidates" || event.scanTruncated || event.scanIncomplete!==false ||
+                event.candidatePaths.length!==1 || event.candidatePaths[0]!==savedSource?.path ||
+                source?.state!=="verified_existing" || source.path!==savedSource?.path ||
+                source.expectedSha256!==savedSource?.expectedSha256 || source.receiptKey!==savedSource?.receiptKey ||
+                next?.state!=="needs_create" || next.path!==step.path ||
+                next.expectedSha256!==step.expectedSha256 || next.receiptKey!==step.receiptKey)
+                throw Error("Same-intake continuation changed; prepare again");
+            }:undefined;
+            receipts.push(apply(a,actor,revalidate));
+          }
           catch(e) {interrupted=e instanceof Error?e.message:"Safe Edit operation failed";break;}
         }
       });

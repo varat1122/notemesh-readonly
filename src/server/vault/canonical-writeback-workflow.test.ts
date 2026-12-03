@@ -428,3 +428,113 @@ describe("M5.3 canonical Safe Edit recipes and verified ChatGPT readiness",()=>{
   expect(repeated.safeEditWorkflow?.steps[1].state).toBe("hold_event_review");
  });
 });
+
+describe("SAM TEXT same-intake continuation with a dated URL",()=>{
+ const item={
+  domain:"macro" as const,entities:["United States"],topic:"Synthetic financing outlook",
+  inputFormat:"text" as const,sourceKind:"official_macro" as const,
+  acquisitionChannel:"assistant_retrieved" as const,contentRepresentation:"verbatim_excerpt" as const,
+  originalDocumentAccess:"excerpt_only" as const,sourceLanguage:"th",
+  publisher:"Synthetic issuer",sourceUrl:"https://example.org/sam-resume",
+  eventDate:"2026-11-04",publicationDate:"2026-11-04",
+  sourceChat:"SAM synthetic regression only",extractedText:"ข้อความสมมติ: แผนออกตราสารยังขึ้นกับความต้องการระดมทุน",
+  contentTypes:["policy" as const],focus:"macro" as const
+ };
+ const review={headlineTh:"แผนออกตราสารเป็นข้อมูลสมมติที่มีเงื่อนไข",
+  whatChangedTh:"แผนระดมทุนตามข้อความที่ได้รับ ไม่ใช่ผลการประมูลจริง",
+  mechanismTh:"ต้นทุนระดมทุนขึ้นกับอุปสงค์และปริมาณตราสารที่ออก",
+  thesisImplicationTh:"ไม่เปลี่ยนมุมมองลงทุนโดยไม่มีข้อมูลเพิ่มเติม",
+  counterEvidenceTh:"แผนอาจเปลี่ยนเมื่อความต้องการระดมทุนเปลี่ยน",
+  requiredEvidenceTh:"ติดตามขนาดประมูลและผลการจัดสรรจริง"};
+ async function captured(){
+  const feed=await route({...item,captureOnly:true});
+  expect(feed.safeEditWorkflow?.steps[0].state).toBe("needs_create");
+  await applyRecipe(feed);
+  const source=feed.safeEditWorkflow!.steps[0];
+  const full={...item,existingIntakeId:feed.planId,researchReview:review};
+  return {feed,source,full,bytes:fs.readFileSync(path.join(vault,source.path),"utf8")};
+ }
+ function prior(pathName:string){
+  return seed(pathName,[
+   "---","event_date: 2026-11-04","source_url: "+item.sourceUrl,"---","# Synthetic separate event candidate"
+  ].join("\n"));
+ }
+ function onlyReview(prepared:Awaited<ReturnType<typeof import("../mcp/canonical-writeback")["prepareCanonicalWriteback"]>>){
+  expect(prepared.steps.map(s=>s.state)).toEqual(["verified_existing","needs_create"]);
+  expect(prepared.previews).toHaveLength(1);
+  expect(prepared.previews[0].kind).toBe("canonical_review");
+ }
+ it("resumes the actual Source once through actor-bound canonical prepare/apply; read-only route remains conservative",async()=>{
+  const {source,full,bytes,feed}=await captured();
+  const readonly=await route(full);
+  expect(readonly.safeEditWorkflow?.status).toBe("hold_source_event_review");
+  vi.doMock("../safe-edit/sync",()=>({withPausedSync:async(run:()=>unknown)=>run()}));
+  try {
+   const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+   const prepared=prepareCanonicalWriteback(full,actor);
+   onlyReview(prepared);
+   const token=prepared.previews[0];
+   const genericAuth={operationId:token.operationId,previewToken:token.previewToken,expectedHash:token.beforeHash};
+   const engine=await import("../safe-edit/engine");
+   expect(()=>engine.apply(genericAuth,actor)).toThrow(/Canonical resume token requires canonical apply/);
+   const {db}=await import("../db");
+   const row=db().prepare("SELECT payload FROM safe_edit_operations WHERE id=?").get(token.operationId) as {payload:string};
+   const {canonicalResumeRequired,...genericRequest}=JSON.parse(row.payload);
+   expect(canonicalResumeRequired).toBe(true);
+   expect(()=>engine.preview(genericRequest,actor)).toThrow(/Operation ID reused/);
+   expect(fs.existsSync(path.join(vault,token.path))).toBe(false);
+   const result=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:prepared.previews.map(x=>({
+    operationId:x.operationId,previewToken:x.previewToken,expectedHash:x.beforeHash
+   }))},actor);
+   expect(result).toMatchObject({status:"saved_verified",readyForNextNews:true,protectedNotesTouched:false});
+   expect(result.receipts).toHaveLength(1);
+   expect(fs.readFileSync(path.join(vault,source.path),"utf8")).toBe(bytes);
+   expect(fs.readdirSync(path.join(vault,"00_Inbox/ChatGPT")).filter(n=>n.endsWith(".md"))).toHaveLength(1);
+   expect(prepareCanonicalWriteback(full,actor).previews).toHaveLength(0);
+  }finally{vi.doUnmock("../safe-edit/sync");}
+ });
+ it.each(["different_actor","missing_receipt","corrupt_receipt","different_source_bytes","different_input","other_event","failed_event_read"] as const)(
+  "does not authorize a Review when %s",async(kind)=>{
+   const {source,full,bytes}=await captured();
+   const {db}=await import("../db");
+   let who=actor;
+   if(kind==="different_actor")who="oauth:other-synthetic";
+   if(kind==="missing_receipt")db().prepare("DELETE FROM safe_edit_operations WHERE id=?").run(source.receiptKey);
+   if(kind==="corrupt_receipt")db().prepare("UPDATE safe_edit_operations SET receipt='{}' WHERE id=?").run(source.receiptKey);
+   if(kind==="different_source_bytes"){
+    fs.writeFileSync(path.join(vault,source.path),bytes+"\n# changed\n");
+    (await import("./indexer")).reindexPath(source.path);
+   }
+   if(kind==="different_input")full.sourceChat="Changed capture declaration";
+   if(kind==="other_event")await prior("10_Knowledge/Macro and Markets/Separate source event.md");
+   if(kind==="failed_event_read"){
+    const lost="10_Knowledge/Macro and Markets/Unreadable dated note.md";
+    await seed(lost,"---\nevent_date: 2026-11-04\n---\n# Synthetic dated note\n");
+    fs.rmSync(path.join(vault,lost));
+   }
+   const {prepareCanonicalWriteback}=await import("../mcp/canonical-writeback");
+   const prepared=prepareCanonicalWriteback(full,who);
+   expect(prepared.steps.find(s=>s.kind==="canonical_review")?.state).toBe("hold_event_review");
+   expect(prepared.previews).toHaveLength(0);
+  });
+ it("revalidates the own-source exception after the sync await before any Review write",async()=>{
+  const {full,source,bytes,feed}=await captured();
+  vi.doMock("../safe-edit/sync",()=>({withPausedSync:async(run:()=>unknown)=>{
+   await prior("10_Knowledge/Macro and Markets/Late source event.md");
+   return run();
+  }}));
+  try {
+   const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+   const prepared=prepareCanonicalWriteback(full,actor);
+   onlyReview(prepared);
+   const result=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:prepared.previews.map(x=>({
+    operationId:x.operationId,previewToken:x.previewToken,expectedHash:x.beforeHash
+   }))},actor);
+   expect(result).toMatchObject({status:"hold_source_event_review",readyForNextNews:false});
+   expect(result.interrupted).toContain("Same-intake continuation changed");
+   expect(result.receipts).toHaveLength(0);
+   expect(fs.existsSync(path.join(vault,prepared.previews[0].path))).toBe(false);
+   expect(fs.readFileSync(path.join(vault,source.path),"utf8")).toBe(bytes);
+  }finally{vi.doUnmock("../safe-edit/sync");}
+ });
+});

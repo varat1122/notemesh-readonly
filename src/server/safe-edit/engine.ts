@@ -201,15 +201,18 @@ function requiresApproval(r:RecordRow) {
     return data.user_endorsed===true || data.user_endorsed==="true" || data.status==="user_endorsed";
   });
 }
-export function preview(input:unknown,actor:string) {
+export function preview(input:unknown,actor:string,canonicalResumeRequired=false) {
   assertEnabled();const p=previewSchema.parse(input);const t=target(p.path);p.path=t.rel;
+  // The marker is server-only journal metadata, not part of the public schema.
+  // It prevents a canonical resume token from being consumed through generic Apply.
+  const storedPayload=JSON.stringify(canonicalResumeRequired?{...p,canonicalResumeRequired:true}:p);
   if(store().prepare("SELECT 1 FROM safe_edit_operations WHERE json_extract(payload,'$.path')=? AND status='writing' LIMIT 1").get(p.path)) throw Error("This path has an interrupted operation; administrator recovery required");
   const before=read(t.abs);
   if(isResearchPath(p.path)) assertResearchSelection([p,before]);
   if(p.change.kind==="create"?before!==null:before===null) throw Error("Create never overwrites; other edits require an existing note");
   const existing=store().prepare("SELECT * FROM safe_edit_operations WHERE id=?").get(p.operationId) as RecordRow|undefined;
   if(existing) {
-    if(existing.actor!==actor||existing.payload!==JSON.stringify(p)) throw Error("Operation ID reused for different input or actor");
+    if(existing.actor!==actor||existing.payload!==storedPayload) throw Error("Operation ID reused for different input or actor");
     if(existing.status==="preview") {
       // A lost response must not strand a canonical source forever. Rotate the
       // one-use token for the SAME actor and payload; invalidate prior tokens
@@ -247,7 +250,7 @@ export function preview(input:unknown,actor:string) {
   }
   assertHeadroom(Buffer.byteLength(after)+Buffer.byteLength(before??"")*3+32_000);
   const token=crypto.randomBytes(32).toString("hex"),expires=Date.now()+TTL;
-  store().prepare("INSERT INTO safe_edit_operations VALUES(?,?,?,?,?,?,?,?,?,'preview',NULL,NULL)").run(p.operationId,actor,JSON.stringify(p),before??"",after,sha256(before??""),sha256(after),sha256(token),expires);
+  store().prepare("INSERT INTO safe_edit_operations VALUES(?,?,?,?,?,?,?,?,?,'preview',NULL,NULL)").run(p.operationId,actor,storedPayload,before??"",after,sha256(before??""),sha256(after),sha256(token),expires);
   log(p.operationId,actor,"preview",{path:p.path,beforeHash:sha256(before??""),afterHash:sha256(after),reason:p.reason});
   return {...publicPreview(row(p.operationId)),previewToken:token};
 }
@@ -312,13 +315,17 @@ export function status(id:string,actor:string) {
   return {operationId:id,status:r.status,path:(JSON.parse(r.payload) as PreviewInput).path,
     beforeHash:r.before_hash,afterHash:r.after_hash,receipt:r.receipt?JSON.parse(r.receipt):null};
 }
-export function apply(input:unknown,actor:string) {
+// Server-only synchronous precondition, evaluated inside the writer lock.
+// Never expose this as a tool input or use it to relax existing CAS checks.
+export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void) {
   assertEnabled();const args=applySchema.parse(input),r=owned(args.operationId,actor);
   if(!crypto.timingSafeEqual(Buffer.from(sha256(args.previewToken),"hex"),Buffer.from(r.token_hash,"hex"))||args.expectedHash!==r.before_hash) throw Error("Invalid preview token or expected hash");
   if(r.status==="written") return status(r.id,actor);
   if(Date.now()>r.expires) throw Error("Preview expired; review a fresh diff");
   if(requiresApproval(r)&&!r.approval) throw Error("Explicit admin approval of this exact thesis diff is required; open approvalUrl");
-  const p=JSON.parse(r.payload) as PreviewInput;
+  const p=JSON.parse(r.payload) as PreviewInput & {canonicalResumeRequired?:boolean};
+  if(p.canonicalResumeRequired===true && !revalidateBeforeWrite)
+    throw Error("Canonical resume token requires canonical apply and locked revalidation");
   if(isResearchPath(p.path)) assertResearchSelection([p,r.before_text,r.after_text]);
   if(r.status==="writing") throw Error("Interrupted write: inspect receipt and backup; do not replay without recovery review");
   // Cross-process lock deliberately has no stale timeout. A crash requires
@@ -328,6 +335,7 @@ export function apply(input:unknown,actor:string) {
   try {
     const {abs}=target(p.path),current=read(abs);
     if((p.change.kind==="create"?current!==null:current===null)||sha256(current??"")!==r.before_hash) throw Error("Version conflict: re-preview; another writer changed this note");
+    revalidateBeforeWrite?.();
     checkEvidence(p,current??"");
     document(r.after_text);assertHeadroom(Buffer.byteLength(r.before_text)*2+Buffer.byteLength(r.after_text)+64_000);
     backup(r,p);

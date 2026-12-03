@@ -106,6 +106,7 @@ export interface WritebackPlan {
     candidatePaths:string[];
     criteria:"same_explicit_company_event_date_and_canonical_source_url"|"same_explicit_unscoped_event_date_and_canonical_source_url";
     scanTruncated:boolean;
+    scanIncomplete?:boolean;
     duplicateAdjudicated:false;
   };
   exactClaimReview:{status:"not_checked_missing_exact_fields"|"checked_indexed_claim_candidates";
@@ -156,16 +157,17 @@ function relatedIssuer(f:Record<string,unknown>,issuer:string):boolean{
   return names.some(v=>typeof v==="string"&&v.trim().toUpperCase()===issuer.trim().toUpperCase());
 }
 function sourceEventCandidates(issuers:string[],sourceUrl:string|null|undefined,eventDate:string|null){
-  const empty={candidatePaths:[] as string[],scanTruncated:false};
+  const empty={candidatePaths:[] as string[],scanTruncated:false,scanIncomplete:false};
   const wanted=sourceUrl?canonicalSourceUrl(sourceUrl):null;
   if(!wanted||!eventDate)return empty;
   const max=25000;
   const rows=db().prepare("SELECT path,frontmatter FROM notes WHERE frontmatter IS NOT NULL ORDER BY path LIMIT ?")
     .all(max+1) as {path:string;frontmatter:string|null}[];
   const paths:string[]=[];
+  let scanIncomplete=false;
   for(const {path,frontmatter} of rows.slice(0,max)){
     let fm:Record<string,unknown>;
-    try {fm=JSON.parse(frontmatter||"null") as Record<string,unknown>;}catch{continue;}
+    try {fm=JSON.parse(frontmatter||"null") as Record<string,unknown>;}catch{scanIncomplete=true;continue;}
     if(!fm||typeof fm!=="object"||Array.isArray(fm))continue;
     const declaredIssuer=[fm.company,fm.entity,fm.ticker,fm.issuer]
       .flatMap(x=>Array.isArray(x)?x:[x]).some(x=>typeof x==="string"&&x.trim().length>0);
@@ -183,14 +185,16 @@ function sourceEventCandidates(issuers:string[],sourceUrl:string|null|undefined,
         const raw=readNote(path).content;
         const urls=raw.match(/https?:\/\/[^\s<>"'\x60]+/g)||[];
         inDocument=urls.some(url=>canonicalSourceUrl(url)===wanted);
-      }catch{continue;}
+      }catch{scanIncomplete=true;continue;}
     }
     if(declared||inDocument)paths.push(path);
   }
-  return {candidatePaths:paths.slice(0,12),scanTruncated:rows.length>max||paths.length>12};
+  return {candidatePaths:paths.slice(0,12),scanTruncated:rows.length>max||paths.length>12,scanIncomplete};
 }
 
-export function planInvestmentWriteback(submitted:WritebackInput):WritebackPlan{
+// The optional actor is an internal authenticated Safe Edit principal, never
+// part of WritebackInput or a caller-supplied receipt/authority.
+export function planInvestmentWriteback(submitted:WritebackInput,actor?:string):WritebackPlan{
   const input=selectedWriteback(submitted);
   // Direct planner callers must obey the same declared enums as both MCP routes.
   // Do not insert defaults into the payload: historical binding bytes stay intact.
@@ -378,7 +382,7 @@ export function planInvestmentWriteback(submitted:WritebackInput):WritebackPlan{
       candidatePaths:sourceMatches.candidatePaths,
       criteria:sourceIssuers.length?"same_explicit_company_event_date_and_canonical_source_url":
         "same_explicit_unscoped_event_date_and_canonical_source_url",
-      scanTruncated:sourceMatches.scanTruncated,duplicateAdjudicated:false
+      scanTruncated:sourceMatches.scanTruncated,scanIncomplete:sourceMatches.scanIncomplete,duplicateAdjudicated:false
     },
     exactClaimReview:{status:claimReady?"checked_indexed_claim_candidates":"not_checked_missing_exact_fields",
       classification,matchingClaimPaths:matched,scanTruncated:truncated},
@@ -390,6 +394,6 @@ export function planInvestmentWriteback(submitted:WritebackInput):WritebackPlan{
     warnings,nextActions:needed
   };
   if(input.completedAnalysis!==undefined||input.researchReview!==undefined||input.captureOnly===true)
-    plan.safeEditWorkflow=buildCanonicalSafeEditWorkflow(input,plan);
+    plan.safeEditWorkflow=buildCanonicalSafeEditWorkflow(input,plan,actor);
   return plan;
 }

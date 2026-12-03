@@ -112,8 +112,35 @@ function legacyCreateReceipt(step: CanonicalSafeEditStep, allowBoundId = false):
   return "conflict";
 }
 
+// A missing Review can resume only from a real actor-bound create of the
+// exact server-rendered Source. A caller's intake ID, file or claimed receipt
+// is not authority. Keep legacy completed-replay handling separate.
+function actorBoundSourceCreate(step:CanonicalSafeEditStep,content:string,actor:string):boolean {
+  const journal=db();
+  if (!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_edit_operations'").get())
+    return false;
+  const rows=journal.prepare(`SELECT id,actor,payload,before_text,after_text,before_hash,after_hash,receipt
+    FROM safe_edit_operations WHERE status='written' AND actor=? AND after_hash=?
+    AND json_extract(payload,'$.path')=? AND json_extract(payload,'$.change.kind')='create'
+    ORDER BY rowid DESC LIMIT 2`).all(actor,step.expectedSha256,step.path) as
+    {id:string;actor:string;payload:string;before_text:string;after_text:string;before_hash:string;after_hash:string;receipt:string|null}[];
+  if(rows.length!==1)return false;
+  const row=rows[0];
+  try {
+    const request=JSON.parse(row.payload);
+    const receipt=JSON.parse(row.receipt??"null");
+    return /^ICW-[a-f0-9]{32}$/.test(row.id) && row.actor===actor &&
+      request.operationId===row.id && request.path===step.path && request.change?.kind==="create" &&
+      request.change.content===content && row.before_text==="" && row.before_hash===sha("") &&
+      row.after_text===content && row.after_hash===step.expectedSha256 && sha(content)===row.after_hash &&
+      receipt?.operationId===row.id && receipt.path===step.path &&
+      receipt.beforeHash===row.before_hash && receipt.afterHash===row.after_hash &&
+      receipt.write==="written" && receipt.readback==="verified" && receipt.reindex==="verified";
+  }catch{return false;}
+}
+
 export function buildCanonicalSafeEditWorkflow(
-  input:WritebackInput,plan:WritebackPlan
+  input:WritebackInput,plan:WritebackPlan,actor?:string
 ):CanonicalSafeEditWorkflow{
   const analysis=input.completedAnalysis?.trim();
   const sourceChat=input.sourceChat?.trim();
@@ -260,8 +287,21 @@ export function buildCanonicalSafeEditWorkflow(
     "- Duplicate, pricing, market expectation and broker versions still require original-source adjudication.",""
   ].join("\n");
   const reviewContent=renderReview(true),legacyReviewContent=renderReview(false);
-  const hasSourceMatch=plan.sourceEventReview.status==="possible_same_source_event_candidates"||
-    plan.exactClaimReview.classification==="duplicate_candidate";
+  const sourceStep=toStep("source_intake",rawPath,sourceContent,tag,false);
+  const sameEvent=plan.sourceEventReview.status==="possible_same_source_event_candidates";
+  // Only the authenticated canonical path can authorize this exact resume.
+  // The read-only recipe remains conservative without an actor. Do not waive
+  // unrelated event candidates, truncated/failed discovery or claim duplicates.
+  const ownSourceOnly=!captureOnly && plan.inputFormat==="text" && typeof actor==="string" && actor.length>0 &&
+    !plan.sourceCapture.attachmentVerified && !plan.sourceCapture.rawAttachmentPath &&
+    !plan.sourceCapture.verifiedOriginalByteSha256 &&
+    input.existingIntakeId===plan.planId && plan.sourceIdentity.mode==="explicit_existing" &&
+    sameEvent && plan.sourceEventReview.scanTruncated===false && plan.sourceEventReview.scanIncomplete===false &&
+    plan.sourceEventReview.candidatePaths.length===1 && plan.sourceEventReview.candidatePaths[0]===rawPath &&
+    plan.sourceIdentity.existingSourcePath===rawPath && plan.sourceIdentity.existingSourceSha256===sourceStep.expectedSha256 &&
+    sourceStep.state==="verified_existing" && sourceContent===proposedSourceContent &&
+    actorBoundSourceCreate(sourceStep,sourceContent,actor);
+  const hasSourceMatch=(sameEvent&&!ownSourceOnly)||plan.exactClaimReview.classification==="duplicate_candidate";
   // A previously imported generic review with the same intake ID must be
   // reconciled before adding a second canonically located review.
   const legacy=plan.routes.find(x=>x.kind==="research_review")?.path;
@@ -270,7 +310,6 @@ export function buildCanonicalSafeEditWorkflow(
     .get(plan.planId,rawPath,reviewPath) as {path:string}|undefined;
   const legacyConflict=Boolean(legacy&&legacy!==reviewPath&&
     db().prepare("SELECT 1 FROM notes WHERE path=? LIMIT 1").get(legacy))||Boolean(otherCanonical);
-  const sourceStep=toStep("source_intake",rawPath,sourceContent,tag,false);
   let reviewStep=captureOnly?null:toStep("canonical_review",reviewPath,reviewContent,tag,hasSourceMatch||legacyConflict);
   // New declarations never rewrite a completed historical Review. Only an
   // exact old rendering AND independently persisted create receipts may reuse
