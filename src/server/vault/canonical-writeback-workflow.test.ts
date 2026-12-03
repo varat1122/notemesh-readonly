@@ -447,13 +447,34 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
   thesisImplicationTh:"ไม่เปลี่ยนมุมมองลงทุนโดยไม่มีข้อมูลเพิ่มเติม",
   counterEvidenceTh:"แผนอาจเปลี่ยนเมื่อความต้องการระดมทุนเปลี่ยน",
   requiredEvidenceTh:"ติดตามขนาดประมูลและผลการจัดสรรจริง"};
- async function captured(){
-  const feed=await route({...item,captureOnly:true});
+ async function captured(extractedText=item.extractedText){
+  const selected={...item,extractedText};
+  const feed=await route({...selected,captureOnly:true});
   expect(feed.safeEditWorkflow?.steps[0].state).toBe("needs_create");
   await applyRecipe(feed);
   const source=feed.safeEditWorkflow!.steps[0];
-  const full={...item,existingIntakeId:feed.planId,researchReview:review};
+  const full={...selected,existingIntakeId:feed.planId,researchReview:review};
   return {feed,source,full,bytes:fs.readFileSync(path.join(vault,source.path),"utf8")};
+ }
+ // Populate only the synthetic index; exact source discovery by identity
+ // still succeeds, but the path-ordered event scan cannot reach that Source.
+ async function exhaustEventScan(){
+  const {db}=await import("../db");
+  const journal=db();
+  const insert=journal.prepare("INSERT INTO notes(path,title,mtime,size,frontmatter) VALUES(?,?,?,?,?)");
+  journal.transaction(()=>{
+   for(let i=0;i<25000;i++)insert.run("00_0Synthetic/"+String(i).padStart(5,"0")+".md","Synthetic unrelated "+i,0,1,"{}");
+  })();
+ }
+ function corruptReplacement(sourcePath:string){
+  const absolute=path.join(vault,sourcePath);
+  const original=fs.readFileSync(absolute);
+  const at=original.indexOf(Buffer.from("\uFFFD","utf8"));
+  expect(at).toBeGreaterThanOrEqual(0);
+  const corrupted=Buffer.concat([original.subarray(0,at),Buffer.from([0xff]),original.subarray(at+3)]);
+  expect(corrupted.equals(original)).toBe(false);
+  expect(corrupted.toString("utf8")).toBe(original.toString("utf8"));
+  fs.writeFileSync(absolute,corrupted);
  }
  function prior(pathName:string){
   return seed(pathName,[
@@ -519,6 +540,98 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
    expect(prepared.steps.find(s=>s.kind==="canonical_review")?.state).toBe("hold_event_review");
    expect(prepared.previews).toHaveLength(0);
   });
+ it("holds a dated explicit continuation when a truncated event scan returns zero matches",async()=>{
+  const {source,full}=await captured();
+  await exhaustEventScan();
+  const observed=await route(full);
+  expect(observed.sourceIdentity.mode).toBe("explicit_existing");
+  expect(observed.sourceEventReview).toMatchObject({candidatePaths:[],scanTruncated:true,scanIncomplete:false});
+  const {prepareCanonicalWriteback}=await import("../mcp/canonical-writeback");
+  const prepared=prepareCanonicalWriteback(full,actor);
+  expect(prepared.steps.find(s=>s.kind==="canonical_review")?.state).toBe("hold_event_review");
+  expect(prepared.previews).toHaveLength(0);
+  expect(fs.existsSync(path.join(vault,source.path))).toBe(true);
+ });
+ it("accepts a valid replacement character but holds identical decoded text with malformed physical bytes",async()=>{
+  const {source,full}=await captured(item.extractedText+" \uFFFD");
+  const {prepareCanonicalWriteback}=await import("../mcp/canonical-writeback");
+  const good=prepareCanonicalWriteback(full,actor);
+  onlyReview(good);
+  corruptReplacement(source.path);
+  const bad=prepareCanonicalWriteback(full,actor);
+  expect(bad.steps[0].state).toBe("hold_conflict");
+  expect(bad.steps[1].state).toBe("hold_event_review");
+  expect(bad.previews).toHaveLength(0);
+  expect(fs.existsSync(path.join(vault,good.previews[0].path))).toBe(false);
+ });
+ it.each(["truncated","lossy_utf8"] as const)("refuses Review write after Sync pause when %s",async(kind)=>{
+  const {source,full,feed}=await captured(item.extractedText+" \uFFFD");
+  vi.doMock("../safe-edit/sync",()=>({withPausedSync:async(run:()=>unknown)=>{
+   if(kind==="truncated")await exhaustEventScan();
+   else corruptReplacement(source.path);
+   return run();
+  }}));
+  try{
+   const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+   const prepared=prepareCanonicalWriteback(full,actor);
+   onlyReview(prepared);
+   const result=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:prepared.previews.map(x=>({
+    operationId:x.operationId,previewToken:x.previewToken,expectedHash:x.beforeHash
+   }))},actor);
+   expect(result.readyForNextNews).toBe(false);
+   expect(result.status).toBe(kind==="truncated"?"hold_source_event_review":"hold_conflict_or_index");
+   expect(result.interrupted).toContain("Same-intake continuation changed");
+   expect(result.receipts).toHaveLength(0);
+   expect(fs.existsSync(path.join(vault,prepared.previews[0].path))).toBe(false);
+  }finally{vi.doUnmock("../safe-edit/sync");}
+ });
+ it("binds the exact create receipt rather than a later same-hash rollback through completion",async()=>{
+  const {source,full,bytes,feed}=await captured();
+  const engine=await import("../safe-edit/engine");
+  const edit=engine.preview({operationId:"sam-edit-before-rollback",path:source.path,reason:"Synthetic edit",
+   change:{kind:"replace",oldText:item.extractedText,newText:item.extractedText+" changed"}},actor);
+  engine.apply({operationId:edit.operationId,previewToken:edit.previewToken,expectedHash:edit.beforeHash},actor);
+  const rollback=engine.preview({operationId:"sam-restore-original-bytes",path:source.path,reason:"Synthetic rollback",
+   change:{kind:"rollback",operationId:edit.operationId}},actor);
+  engine.apply({operationId:rollback.operationId,previewToken:rollback.previewToken,expectedHash:rollback.beforeHash},actor);
+  expect(fs.readFileSync(path.join(vault,source.path)).equals(Buffer.from(bytes))).toBe(true);
+  expect(engine.writtenOperationFor(source.path,source.expectedSha256,actor)).toBe(rollback.operationId);
+  vi.doMock("../safe-edit/sync",()=>({withPausedSync:async(run:()=>unknown)=>run()}));
+  try{
+   const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+   const prepared=prepareCanonicalWriteback(full,actor);
+   onlyReview(prepared);
+   expect(prepared.steps[0].receiptKey).toBe(source.receiptKey);
+   const result=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:prepared.previews.map(x=>({
+    operationId:x.operationId,previewToken:x.previewToken,expectedHash:x.beforeHash
+   }))},actor);
+   expect(result.status).toBe("saved_verified");
+   expect(result.steps[0].receiptKey).toBe(source.receiptKey);
+   expect(result.receipts).toHaveLength(1);
+   expect(prepareCanonicalWriteback(full,actor).previews).toHaveLength(0);
+  }finally{vi.doUnmock("../safe-edit/sync");}
+ });
+ it("requires fresh Review authorization if the validated create identity changes after prepare",async()=>{
+  const {source,full,feed}=await captured();
+  const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+  const prepared=prepareCanonicalWriteback(full,actor);
+  onlyReview(prepared);
+  const {db}=await import("../db");
+  const row=db().prepare("SELECT payload,receipt FROM safe_edit_operations WHERE id=?").get(source.receiptKey) as {payload:string;receipt:string};
+  const replacementId="ICW-"+"a".repeat(32);
+  expect(replacementId).not.toBe(source.receiptKey);
+  db().prepare("UPDATE safe_edit_operations SET id=?,payload=?,receipt=? WHERE id=?").run(
+   replacementId,JSON.stringify({...JSON.parse(row.payload),operationId:replacementId}),
+   JSON.stringify({...JSON.parse(row.receipt),operationId:replacementId}),source.receiptKey);
+  await expect(applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:prepared.previews.map(x=>({
+   operationId:x.operationId,previewToken:x.previewToken,expectedHash:x.beforeHash
+  }))},actor)).rejects.toThrow(/Authorization must exactly match/);
+  expect(fs.existsSync(path.join(vault,prepared.previews[0].path))).toBe(false);
+  const fresh=prepareCanonicalWriteback(full,actor);
+  onlyReview(fresh);
+  expect(fresh.steps[0].receiptKey).toBe(replacementId);
+  expect(fresh.previews[0].operationId).not.toBe(prepared.previews[0].operationId);
+ });
  it("revalidates the own-source exception after the sync await before any Review write",async()=>{
   const {full,source,bytes,feed}=await captured();
   vi.doMock("../safe-edit/sync",()=>({withPausedSync:async(run:()=>unknown)=>{

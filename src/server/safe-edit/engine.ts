@@ -326,6 +326,8 @@ export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void
   const p=JSON.parse(r.payload) as PreviewInput & {canonicalResumeRequired?:boolean};
   if(p.canonicalResumeRequired===true && !revalidateBeforeWrite)
     throw Error("Canonical resume token requires canonical apply and locked revalidation");
+  if(revalidateBeforeWrite && p.canonicalResumeRequired!==true)
+    throw Error("Canonical resume requires a fresh marked preview");
   if(isResearchPath(p.path)) assertResearchSelection([p,r.before_text,r.after_text]);
   if(r.status==="writing") throw Error("Interrupted write: inspect receipt and backup; do not replay without recovery review");
   // Cross-process lock deliberately has no stale timeout. A crash requires

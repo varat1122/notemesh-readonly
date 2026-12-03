@@ -11,6 +11,7 @@ import { z } from "zod";
 import { planInvestmentWriteback, acquisitionChannels, contentRepresentations, originalDocumentAccesses } from "../vault/investment-writeback-router";
 import { apply, preview, status, writtenOperationFor } from "../safe-edit/engine";
 import { withPausedSync } from "../safe-edit/sync";
+import { boundResumeSourceCreateReceipt, requiresDatedSourceResume } from "../vault/canonical-writeback-workflow";
 
 const nonempty = z.string().min(1);
 const canonicalBaseSchema = z.object({
@@ -107,13 +108,24 @@ function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
   // Bind canonical tokens to every validated, selected input field, even a
   // claim which changed no rendered note. The schema supplies stable key order.
   const binding=createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  const source=workflow.steps.find(s=>s.kind==="source_intake");
+  const createReceipt=source?boundResumeSourceCreateReceipt(source):undefined;
+  if(requiresDatedSourceResume(plan) && workflow.steps.some(s=>s.kind==="canonical_review"&&s.state==="needs_create") &&
+    !ownSourceResume(plan,workflow))
+    throw Error("Dated same-intake Review requires a verified Source create and complete discovery");
   for(const step of workflow.steps){
     if (step.safeEditRequest) {
-      const key="ICW-"+createHash("sha256").update(step.receiptKey+binding).digest("hex").slice(0,32);
+      // Bind the resume preview to the exact validated Source create, not
+      // merely the selected input or the latest same-hash journal operation.
+      const keyInput=step.kind==="canonical_review"&&createReceipt&&source?
+        JSON.stringify(["same-intake-resume-v2",step.receiptKey,binding,createReceipt,source.expectedSha256]):
+        step.receiptKey+binding;
+      const key="ICW-"+createHash("sha256").update(keyInput).digest("hex").slice(0,32);
       step.receiptKey=key;
       step.safeEditRequest.operationId=key;
     } else if (step.state==="verified_existing") {
-      step.receiptKey=writtenOperationFor(step.path,step.expectedSha256,actor) ?? step.receiptKey;
+      step.receiptKey=boundResumeSourceCreateReceipt(step) ??
+        writtenOperationFor(step.path,step.expectedSha256,actor) ?? step.receiptKey;
     }
     const allowed = step.kind === "source_intake" ? /^00_Inbox\/ChatGPT\/Investment Intake - IN-[A-F0-9]{16}\.md$/ :
       /^10_Knowledge\/(Company Research|Industry and Concepts|Macro and Markets)\/Investment Review - [^/]+\.md$/;
@@ -126,9 +138,9 @@ function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
 
 function ownSourceResume(plan:ReturnType<typeof planInvestmentWriteback>,workflow:NonNullable<ReturnType<typeof planInvestmentWriteback>["safeEditWorkflow"]>) {
   const pending=workflow.steps.filter(s=>s.state==="needs_create");
-  return plan.sourceIdentity.mode==="explicit_existing" &&
-    plan.sourceEventReview.status==="possible_same_source_event_candidates" &&
-    workflow.steps.find(s=>s.kind==="source_intake")?.state==="verified_existing" &&
+  const source=workflow.steps.find(s=>s.kind==="source_intake");
+  return requiresDatedSourceResume(plan) &&
+    source?.state==="verified_existing" && Boolean(boundResumeSourceCreateReceipt(source)) &&
     pending.length===1 && pending[0].kind==="canonical_review";
 }
 
@@ -188,7 +200,8 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
               const source=fresh.workflow.steps.find(s=>s.kind==="source_intake");
               const next=fresh.workflow.steps.find(s=>s.kind==="canonical_review");
               const event=fresh.plan.sourceEventReview;
-              if(fresh.plan.planId!==plan.planId || fresh.plan.sourceIdentity.mode!=="explicit_existing" ||
+              if(!ownSourceResume(fresh.plan,fresh.workflow) || fresh.plan.planId!==plan.planId ||
+                fresh.plan.sourceIdentity.mode!=="explicit_existing" ||
                 event.status!=="possible_same_source_event_candidates" || event.scanTruncated || event.scanIncomplete!==false ||
                 event.candidatePaths.length!==1 || event.candidatePaths[0]!==savedSource?.path ||
                 source?.state!=="verified_existing" || source.path!==savedSource?.path ||

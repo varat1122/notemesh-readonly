@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { db } from "../db";
 import { splitFrontmatter } from "./markdown";
 import { readNote } from "./notes";
+import { resolveNotePath, withVaultFile } from "./paths";
 import { searchVault } from "./queries";
 import type { WritebackInput, WritebackPlan } from "./investment-writeback-router";
 import {renderThaiResearchM55,validateResearchM55} from "./research-quality-m55";
@@ -112,31 +113,56 @@ function legacyCreateReceipt(step: CanonicalSafeEditStep, allowBoundId = false):
   return "conflict";
 }
 
+// Internal witness: never serialized as caller-supplied plan authority.
+const resumeCreateReceipts=new WeakMap<CanonicalSafeEditStep,string>();
+export function boundResumeSourceCreateReceipt(step:CanonicalSafeEditStep):string|undefined {
+  return resumeCreateReceipts.get(step);
+}
+// Classify the dated explicit TEXT continuation independently of match count:
+// zero matches from an incomplete scan are not evidence that a Review is new.
+export function requiresDatedSourceResume(plan:WritebackPlan):boolean {
+  return plan.inputFormat==="text" && plan.sourceIdentity.mode==="explicit_existing" &&
+    plan.sourceEventReview.status!=="insufficient_identity";
+}
+function physicalSourceMatches(step:CanonicalSafeEditStep,content:string):boolean {
+  try {
+    const expected=Buffer.from(content,"utf8");
+    return withVaultFile(resolveNotePath(step.path),({stat,read})=>{
+      if(stat.nlink!==1 || stat.size!==expected.length)return false;
+      const bytes=read();
+      return bytes.equals(expected) && !bytes.includes(0) &&
+        createHash("sha256").update(bytes).digest("hex")===step.expectedSha256 &&
+        new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes)===content;
+    });
+  }catch{return false;}
+}
+
 // A missing Review can resume only from a real actor-bound create of the
 // exact server-rendered Source. A caller's intake ID, file or claimed receipt
 // is not authority. Keep legacy completed-replay handling separate.
-function actorBoundSourceCreate(step:CanonicalSafeEditStep,content:string,actor:string):boolean {
+function actorBoundSourceCreate(step:CanonicalSafeEditStep,content:string,actor:string):string|undefined {
   const journal=db();
   if (!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_edit_operations'").get())
-    return false;
+    return undefined;
   const rows=journal.prepare(`SELECT id,actor,payload,before_text,after_text,before_hash,after_hash,receipt
     FROM safe_edit_operations WHERE status='written' AND actor=? AND after_hash=?
     AND json_extract(payload,'$.path')=? AND json_extract(payload,'$.change.kind')='create'
     ORDER BY rowid DESC LIMIT 2`).all(actor,step.expectedSha256,step.path) as
     {id:string;actor:string;payload:string;before_text:string;after_text:string;before_hash:string;after_hash:string;receipt:string|null}[];
-  if(rows.length!==1)return false;
+  if(rows.length!==1)return undefined;
   const row=rows[0];
   try {
     const request=JSON.parse(row.payload);
     const receipt=JSON.parse(row.receipt??"null");
-    return /^ICW-[a-f0-9]{32}$/.test(row.id) && row.actor===actor &&
+    const valid=/^ICW-[a-f0-9]{32}$/.test(row.id) && row.actor===actor &&
       request.operationId===row.id && request.path===step.path && request.change?.kind==="create" &&
       request.change.content===content && row.before_text==="" && row.before_hash===sha("") &&
       row.after_text===content && row.after_hash===step.expectedSha256 && sha(content)===row.after_hash &&
       receipt?.operationId===row.id && receipt.path===step.path &&
       receipt.beforeHash===row.before_hash && receipt.afterHash===row.after_hash &&
       receipt.write==="written" && receipt.readback==="verified" && receipt.reindex==="verified";
-  }catch{return false;}
+    return valid?row.id:undefined;
+  }catch{return undefined;}
 }
 
 export function buildCanonicalSafeEditWorkflow(
@@ -289,19 +315,27 @@ export function buildCanonicalSafeEditWorkflow(
   const reviewContent=renderReview(true),legacyReviewContent=renderReview(false);
   const sourceStep=toStep("source_intake",rawPath,sourceContent,tag,false);
   const sameEvent=plan.sourceEventReview.status==="possible_same_source_event_candidates";
+  const datedResume=!captureOnly && requiresDatedSourceResume(plan);
+  // The ordinary reader decodes with replacement; a decoded hash cannot
+  // establish the physical Source bytes for this receipt-backed admission.
+  if(datedResume && sourceStep.state==="verified_existing" && !physicalSourceMatches(sourceStep,sourceContent)){
+    sourceStep.state="hold_conflict";
+    sourceStep.readbackVerified=false;
+  }
   // Only the authenticated canonical path can authorize this exact resume.
-  // The read-only recipe remains conservative without an actor. Do not waive
-  // unrelated event candidates, truncated/failed discovery or claim duplicates.
-  const ownSourceOnly=!captureOnly && plan.inputFormat==="text" && typeof actor==="string" && actor.length>0 &&
+  // Zero matches, incomplete scans, external candidates and invalid receipts
+  // cannot grant a pending dated explicit TEXT Review a normal preview.
+  const eligibleOwnSource=datedResume && typeof actor==="string" && actor.length>0 &&
     !plan.sourceCapture.attachmentVerified && !plan.sourceCapture.rawAttachmentPath &&
     !plan.sourceCapture.verifiedOriginalByteSha256 &&
     input.existingIntakeId===plan.planId && plan.sourceIdentity.mode==="explicit_existing" &&
     sameEvent && plan.sourceEventReview.scanTruncated===false && plan.sourceEventReview.scanIncomplete===false &&
     plan.sourceEventReview.candidatePaths.length===1 && plan.sourceEventReview.candidatePaths[0]===rawPath &&
     plan.sourceIdentity.existingSourcePath===rawPath && plan.sourceIdentity.existingSourceSha256===sourceStep.expectedSha256 &&
-    sourceStep.state==="verified_existing" && sourceContent===proposedSourceContent &&
-    actorBoundSourceCreate(sourceStep,sourceContent,actor);
-  const hasSourceMatch=(sameEvent&&!ownSourceOnly)||plan.exactClaimReview.classification==="duplicate_candidate";
+    sourceStep.state==="verified_existing" && sourceContent===proposedSourceContent;
+  const createReceipt=eligibleOwnSource && actor?actorBoundSourceCreate(sourceStep,sourceContent,actor):undefined;
+  if(createReceipt)resumeCreateReceipts.set(sourceStep,createReceipt);
+  const hasSourceMatch=((sameEvent||datedResume)&&!createReceipt)||plan.exactClaimReview.classification==="duplicate_candidate";
   // A previously imported generic review with the same intake ID must be
   // reconciled before adding a second canonically located review.
   const legacy=plan.routes.find(x=>x.kind==="research_review")?.path;
