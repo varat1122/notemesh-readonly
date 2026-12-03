@@ -436,6 +436,7 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
   acquisitionChannel:"assistant_retrieved" as const,contentRepresentation:"verbatim_excerpt" as const,
   originalDocumentAccess:"excerpt_only" as const,sourceLanguage:"th",
   publisher:"Synthetic issuer",sourceUrl:"https://example.org/sam-resume",
+  sourceChannel:"synthetic_fixture",attributedOrigin:"Synthetic issuer",
   eventDate:"2026-11-04",publicationDate:"2026-11-04",
   sourceChat:"SAM synthetic regression only",extractedText:"ข้อความสมมติ: แผนออกตราสารยังขึ้นกับความต้องการระดมทุน",
   contentTypes:["policy" as const],focus:"macro" as const
@@ -460,6 +461,7 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
   ].join("\n"));
  }
  function onlyReview(prepared:Awaited<ReturnType<typeof import("../mcp/canonical-writeback")["prepareCanonicalWriteback"]>>){
+  expect(prepared.qualityIssues).toEqual([]);
   expect(prepared.steps.map(s=>s.state)).toEqual(["verified_existing","needs_create"]);
   expect(prepared.previews).toHaveLength(1);
   expect(prepared.previews[0].kind).toBe("canonical_review");
