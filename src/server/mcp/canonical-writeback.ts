@@ -139,8 +139,12 @@ function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
 function ownSourceResume(plan:ReturnType<typeof planInvestmentWriteback>,workflow:NonNullable<ReturnType<typeof planInvestmentWriteback>["safeEditWorkflow"]>) {
   const pending=workflow.steps.filter(s=>s.state==="needs_create");
   const source=workflow.steps.find(s=>s.kind==="source_intake");
+  const event=plan.sourceEventReview;
   return requiresDatedSourceResume(plan) &&
     source?.state==="verified_existing" && Boolean(boundResumeSourceCreateReceipt(source)) &&
+    event.status==="possible_same_source_event_candidates" &&
+    event.scanTruncated===false && event.scanIncomplete===false &&
+    event.candidatePaths.length===1 && event.candidatePaths[0]===source.path &&
     pending.length===1 && pending[0].kind==="canonical_review";
 }
 
@@ -186,6 +190,7 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
   let interrupted:string|null=null;
   const savedSource=workflow.steps.find(s=>s.kind==="source_intake");
   const resumingOwnSource=ownSourceResume(plan,workflow);
+  const lockedSourceWitness:{source?:typeof savedSource}={};
   if(pending.length) {
     try {
       await withPausedSync(()=>{
@@ -209,6 +214,7 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
                 next?.state!=="needs_create" || next.path!==step.path ||
                 next.expectedSha256!==step.expectedSha256 || next.receiptKey!==step.receiptKey)
                 throw Error("Same-intake continuation changed; prepare again");
+              lockedSourceWitness.source=source;
             }:undefined;
             receipts.push(apply(a,actor,revalidate));
           }
@@ -220,6 +226,32 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
   // Re-plan from the unchanged source input; trust disk hash/FTS readback, not
   // mere Safe Edit success or a stale pre-write plan.
   const after=planned(args.input,actor).workflow;
+  // The final discovery can now legitimately include the just-written Review.
+  // Reverify the Source create identity separately, and never substitute a
+  // same-hash rollback or a new create for the witness used to authorize it.
+  if(resumingOwnSource && receipts.length>0 && savedSource){
+    const locked=lockedSourceWitness.source;
+    const current=after.steps.find(s=>s.kind==="source_intake");
+    if(!locked || !current || current.state!=="verified_existing" ||
+      current.path!==locked.path || current.expectedSha256!==locked.expectedSha256 ||
+      boundResumeSourceCreateReceipt(current)!==locked.receiptKey ||
+      current.receiptKey!==locked.receiptKey){
+      // A Review may already exist. Retain its actual receipt and mark the
+      // lineage unresolved; the returned Source ID is the original witness,
+      // not a newly verified receipt or a claim that no write occurred.
+      if(current){
+        current.state="hold_conflict";
+        current.safeEditRequest=null;
+        current.receiptKey=savedSource.receiptKey;
+        if(current.path!==savedSource.path || current.expectedSha256!==savedSource.expectedSha256)
+          current.readbackVerified=false;
+      }
+      after.status="hold_conflict_or_index";
+      after.readyForNextNews=false;
+      after.analysisComplete=false;
+      interrupted=[interrupted,"Same-intake Source create receipt could not be reverified after write; inspect durable receipts"].filter(Boolean).join("; ");
+    }
+  }
   return {phase:"apply_verified_or_pending",planId:plan.planId,
     status:after.status,readyForNextNews:after.readyForNextNews,
     qualityIssues:after.qualityIssues,

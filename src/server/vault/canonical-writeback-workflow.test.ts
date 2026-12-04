@@ -585,8 +585,10 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
    expect(fs.existsSync(path.join(vault,prepared.previews[0].path))).toBe(false);
   }finally{vi.doUnmock("../safe-edit/sync");}
  });
- it("binds the exact create receipt rather than a later same-hash rollback through completion",async()=>{
+ it.each([false,true])("binds the exact create receipt rather than a same-hash rollback through completion (Review has URL: %s)",async(includesUrl)=>{
   const {source,full,bytes,feed}=await captured();
+  if(includesUrl)full.researchReview={...full.researchReview,
+   requiredEvidenceTh:full.researchReview.requiredEvidenceTh+" "+item.sourceUrl};
   const engine=await import("../safe-edit/engine");
   const edit=engine.preview({operationId:"sam-edit-before-rollback",path:source.path,reason:"Synthetic edit",
    change:{kind:"replace",oldText:item.extractedText,newText:item.extractedText+" changed"}},actor);
@@ -606,9 +608,41 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
     operationId:x.operationId,previewToken:x.previewToken,expectedHash:x.beforeHash
    }))},actor);
    expect(result.status).toBe("saved_verified");
-   expect(result.steps[0].receiptKey).toBe(source.receiptKey);
+   expect(result.readyForNextNews).toBe(true);
+   expect(result.steps[0]).toMatchObject({receiptKey:source.receiptKey,state:"verified_existing",readbackVerified:true,indexed:true,searchable:true});
    expect(result.receipts).toHaveLength(1);
-   expect(prepareCanonicalWriteback(full,actor).previews).toHaveLength(0);
+   const observed=await route(full);
+   expect(observed.sourceEventReview.candidatePaths.sort()).toEqual(
+    (includesUrl?[source.path,prepared.previews[0].path]:[source.path]).sort());
+   expect(fs.readFileSync(path.join(vault,source.path)).equals(Buffer.from(bytes))).toBe(true);
+   expect(fs.readdirSync(path.join(vault,"00_Inbox/ChatGPT")).filter(n=>n.endsWith(".md"))).toHaveLength(1);
+   const replay=prepareCanonicalWriteback(full,actor);
+   expect(replay.previews).toHaveLength(0);
+   expect(replay.steps[0].receiptKey).toBe(source.receiptKey);
+  }finally{vi.doUnmock("../safe-edit/sync");}
+ });
+ it("reports the completed Review write but holds if its Source create receipt cannot be reverified afterwards",async()=>{
+  const {source,full,feed}=await captured();
+  full.researchReview={...full.researchReview,
+   requiredEvidenceTh:full.researchReview.requiredEvidenceTh+" "+item.sourceUrl};
+  vi.doMock("../safe-edit/sync",()=>({withPausedSync:async(run:()=>unknown)=>{
+   const written=run();
+   const {db}=await import("../db");
+   db().prepare("UPDATE safe_edit_operations SET receipt='{}' WHERE id=?").run(source.receiptKey);
+   return written;
+  }}));
+  try{
+   const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+   const prepared=prepareCanonicalWriteback(full,actor);
+   onlyReview(prepared);
+   const result=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:prepared.previews.map(x=>({
+    operationId:x.operationId,previewToken:x.previewToken,expectedHash:x.beforeHash
+   }))},actor);
+   expect(result).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,outcome:"pending_or_blocked"});
+   expect(result.steps[0]).toMatchObject({state:"hold_conflict",receiptKey:source.receiptKey});
+   expect(result.interrupted).toContain("Source create receipt could not be reverified after write");
+   expect(result.receipts).toHaveLength(1);
+   expect(fs.existsSync(path.join(vault,prepared.previews[0].path))).toBe(true);
   }finally{vi.doUnmock("../safe-edit/sync");}
  });
  it("requires fresh Review authorization if the validated create identity changes after prepare",async()=>{

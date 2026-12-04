@@ -322,20 +322,23 @@ export function buildCanonicalSafeEditWorkflow(
     sourceStep.state="hold_conflict";
     sourceStep.readbackVerified=false;
   }
-  // Only the authenticated canonical path can authorize this exact resume.
-  // Zero matches, incomplete scans, external candidates and invalid receipts
-  // cannot grant a pending dated explicit TEXT Review a normal preview.
-  const eligibleOwnSource=datedResume && typeof actor==="string" && actor.length>0 &&
+  // Source-create evidence and permission to create a Review are distinct.
+  // The same verified create must remain identifiable after the new Review
+  // is indexed as a second event candidate. This is NOT an admission waiver.
+  const eligibleSourceIdentity=datedResume && typeof actor==="string" && actor.length>0 &&
     !plan.sourceCapture.attachmentVerified && !plan.sourceCapture.rawAttachmentPath &&
     !plan.sourceCapture.verifiedOriginalByteSha256 &&
     input.existingIntakeId===plan.planId && plan.sourceIdentity.mode==="explicit_existing" &&
-    sameEvent && plan.sourceEventReview.scanTruncated===false && plan.sourceEventReview.scanIncomplete===false &&
-    plan.sourceEventReview.candidatePaths.length===1 && plan.sourceEventReview.candidatePaths[0]===rawPath &&
     plan.sourceIdentity.existingSourcePath===rawPath && plan.sourceIdentity.existingSourceSha256===sourceStep.expectedSha256 &&
     sourceStep.state==="verified_existing" && sourceContent===proposedSourceContent;
-  const createReceipt=eligibleOwnSource && actor?actorBoundSourceCreate(sourceStep,sourceContent,actor):undefined;
+  const createReceipt=eligibleSourceIdentity && actor?actorBoundSourceCreate(sourceStep,sourceContent,actor):undefined;
   if(createReceipt)resumeCreateReceipts.set(sourceStep,createReceipt);
-  const hasSourceMatch=((sameEvent||datedResume)&&!createReceipt)||plan.exactClaimReview.classification==="duplicate_candidate";
+  // Keep the previously accepted admission conditions intact: a verified
+  // Source create alone cannot waive incomplete scans or other candidates.
+  const ownSourceOnly=Boolean(createReceipt) && sameEvent &&
+    plan.sourceEventReview.scanTruncated===false && plan.sourceEventReview.scanIncomplete===false &&
+    plan.sourceEventReview.candidatePaths.length===1 && plan.sourceEventReview.candidatePaths[0]===rawPath;
+  const hasSourceMatch=((sameEvent||datedResume)&&!ownSourceOnly)||plan.exactClaimReview.classification==="duplicate_candidate";
   // A previously imported generic review with the same intake ID must be
   // reconciled before adding a second canonically located review.
   const legacy=plan.routes.find(x=>x.kind==="research_review")?.path;
