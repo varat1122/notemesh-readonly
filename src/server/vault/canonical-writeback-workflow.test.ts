@@ -585,6 +585,11 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
    expect(fs.existsSync(path.join(vault,prepared.previews[0].path))).toBe(false);
   }finally{vi.doUnmock("../safe-edit/sync");}
  });
+ function linkedReplay<T extends {existingIntakeId?:string}>(full:T){
+  const {existingIntakeId,...linked}=full;
+  expect(existingIntakeId).toBeDefined();
+  return linked;
+ }
  it.each([false,true])("binds the exact create receipt rather than a same-hash rollback through completion (Review has URL: %s)",async(includesUrl)=>{
   const {source,full,bytes,feed}=await captured();
   if(includesUrl)full.researchReview={...full.researchReview,
@@ -622,6 +627,19 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
    const replayApplied=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:[]},actor);
    expect(replayApplied).toMatchObject({status:"saved_verified",readyForNextNews:true,receipts:[]});
    expect(replayApplied.steps[0].receiptKey).toBe(source.receiptKey);
+   const linked=linkedReplay(full);
+   for(const replayInput of [full,linked]){
+    const readOnly=await route(replayInput);
+    expect(readOnly.safeEditWorkflow).toMatchObject({status:"saved_verified",readyForNextNews:true});
+    expect(readOnly.safeEditWorkflow?.steps[0].receiptKey).toBe(source.receiptKey);
+    expect(readOnly.safeEditWorkflow?.steps[1].receiptKey).toBe(prepared.previews[0].operationId);
+    const noPreview=prepareCanonicalWriteback(replayInput,actor);
+    expect(noPreview).toMatchObject({workflowStatus:"saved_verified",previews:[]});
+    const noWrite=await applyCanonicalWriteback({input:replayInput,planId:feed.planId,authorizations:[]},actor);
+    expect(noWrite).toMatchObject({status:"saved_verified",readyForNextNews:true,receipts:[]});
+    expect(noWrite.steps[0].receiptKey).toBe(source.receiptKey);
+   }
+   expect((await route(linked)).sourceIdentity.mode).toBe("linked_existing");
    if(includesUrl){
     // A valid-looking different create identity still cannot prove the
     // completed marked Review's original operation binding.
@@ -636,11 +654,24 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
     const changed=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:[]},actor);
     expect(changed).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,receipts:[]});
     expect(changed.qualityIssues).toContain("same_intake_completed_receipt_binding_changed");
+    for(const replayInput of [full,linked]){
+     const readOnly=await route(replayInput);
+     expect(readOnly.safeEditWorkflow).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false});
+     expect(readOnly.safeEditWorkflow?.qualityIssues).toContain("same_intake_completed_receipt_binding_changed");
+     expect(prepareCanonicalWriteback(replayInput,actor)).toMatchObject({workflowStatus:"hold_conflict_or_index",previews:[]});
+     const blocked=await applyCanonicalWriteback({input:replayInput,planId:feed.planId,authorizations:[]},actor);
+     expect(blocked).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,receipts:[]});
+     expect(blocked.qualityIssues).toContain("same_intake_completed_receipt_binding_changed");
+    }
     journal.prepare("UPDATE safe_edit_operations SET id=?,payload=?,receipt=? WHERE id=?").run(
      source.receiptKey,original.payload,original.receipt,changedId);
     const restored=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:[]},actor);
     expect(restored).toMatchObject({status:"saved_verified",readyForNextNews:true,receipts:[]});
     expect(restored.steps[0].receiptKey).toBe(source.receiptKey);
+    const restoredLinked=await applyCanonicalWriteback({input:linked,planId:feed.planId,authorizations:[]},actor);
+    expect(restoredLinked).toMatchObject({status:"saved_verified",readyForNextNews:true,receipts:[]});
+    expect(restoredLinked.steps[0].receiptKey).toBe(source.receiptKey);
+    expect((await route(linked)).safeEditWorkflow?.status).toBe("saved_verified");
    }
   }finally{vi.doUnmock("../safe-edit/sync");}
  });
@@ -675,11 +706,18 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
    const reviewBytes=fs.readFileSync(reviewPath);
    const replay=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:[]},actor);
    expect(replay).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,outcome:"pending_or_blocked",receipts:[]});
-   if(field==="receipt"){
-    const again=prepareCanonicalWriteback(full,actor);
-    expect(again.workflowStatus).toBe("hold_conflict_or_index");
-    expect(again.previews).toHaveLength(0);
-    expect((await route(full)).safeEditWorkflow?.status).toBe("hold_conflict_or_index");
+   const linked=linkedReplay(full);
+   const linkedBlocked=await applyCanonicalWriteback({input:linked,planId:feed.planId,authorizations:[]},actor);
+   expect(linkedBlocked).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,receipts:[]});
+   for(const replayInput of [full,linked]){
+    const readOnly=await route(replayInput);
+    expect(readOnly.safeEditWorkflow).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false});
+    expect(readOnly.safeEditWorkflow?.steps.every(s=>s.safeEditRequest===null)).toBe(true);
+    if(field==="receipt"){
+     const again=prepareCanonicalWriteback(replayInput,actor);
+     expect(again.workflowStatus).toBe("hold_conflict_or_index");
+     expect(again.previews).toHaveLength(0);
+    }
    }
    expect(fs.readFileSync(reviewPath)).toEqual(reviewBytes);
    expect(journal.prepare("SELECT count(*) AS n FROM safe_edit_operations WHERE id=? AND status='written'").get(prepared.previews[0].operationId)).toEqual({n:1});
@@ -689,8 +727,30 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
    const repaired=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:[]},actor);
    expect(repaired).toMatchObject({status:"saved_verified",readyForNextNews:true,receipts:[]});
    expect(repaired.steps[0].receiptKey).toBe(source.receiptKey);
+   const repairedLinked=await applyCanonicalWriteback({input:linked,planId:feed.planId,authorizations:[]},actor);
+   expect(repairedLinked).toMatchObject({status:"saved_verified",readyForNextNews:true,receipts:[]});
+   expect(repairedLinked.steps[0].receiptKey).toBe(source.receiptKey);
+   expect((await route(linked)).safeEditWorkflow?.status).toBe("saved_verified");
    expect(fs.readFileSync(reviewPath)).toEqual(reviewBytes);
   }finally{vi.doUnmock("../safe-edit/sync");}
+ });
+ it("preserves historical unmarked dated completed pairs with valid create receipts",async()=>{
+  const input={...item,researchReview:review};
+  const fresh=await route(input);
+  expect(fresh.safeEditWorkflow?.steps.map(s=>s.state)).toEqual(["needs_create","needs_create"]);
+  await applyRecipe(fresh);
+  const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+  const {db}=await import("../db");
+  const rows=db().prepare("SELECT payload FROM safe_edit_operations WHERE status='written'").all() as {payload:string}[];
+  expect(rows).toHaveLength(2);
+  expect(rows.every(row=>!JSON.parse(row.payload).canonicalResumeRequired)).toBe(true);
+  for(const replayInput of [input,{...input,existingIntakeId:fresh.planId}]){
+   expect((await route(replayInput)).safeEditWorkflow?.status).toBe("saved_verified");
+   expect(prepareCanonicalWriteback(replayInput,actor)).toMatchObject({workflowStatus:"saved_verified",previews:[]});
+   const done=await applyCanonicalWriteback({input:replayInput,planId:fresh.planId,authorizations:[]},actor);
+   expect(done).toMatchObject({status:"saved_verified",readyForNextNews:true,receipts:[]});
+  }
+  expect(db().prepare("SELECT count(*) AS n FROM safe_edit_operations WHERE status='written'").get()).toEqual({n:2});
  });
  it("requires fresh Review authorization if the validated create identity changes after prepare",async()=>{
   const {source,full,feed}=await captured();

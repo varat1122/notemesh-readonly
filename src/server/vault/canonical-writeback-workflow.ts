@@ -11,8 +11,83 @@ import { resolveNotePath, withVaultFile } from "./paths";
 import { searchVault } from "./queries";
 import type { WritebackInput, WritebackPlan } from "./investment-writeback-router";
 import {renderThaiResearchM55,validateResearchM55} from "./research-quality-m55";
+import { z } from "zod";
+import { exclusionRanges, selectedWriteback } from "../research-minimization";
+
+// Shared canonical contract. Keep the existing field order and validation:
+// the serialized selected input is part of already-issued operation IDs.
+export const acquisitionChannels = ["user_submitted","assistant_retrieved","connected_provider","historical_archive","unknown"] as const;
+export const contentRepresentations = ["verbatim_text","verbatim_excerpt","transcription","paraphrase","unknown"] as const;
+export const originalDocumentAccesses = ["full_original","excerpt_only","text_transcription","not_obtained"] as const;
+
+const nonempty = z.string().min(1);
+const canonicalBaseSchema = z.object({
+  domain: z.enum(["company", "industry", "macro", "asset"]),
+  entities: z.array(z.string().min(1).max(120)).min(1).max(6),
+  topic: nonempty.max(250),
+  inputFormat: z.enum(["text", "screenshot", "pdf", "mixed"]),
+  sourceKind: z.enum(["broker_research", "issuer_release", "regulatory_filing", "news_media",
+    "user_commentary", "archived_chat", "social_repost", "industry_research", "official_macro", "unknown"]),
+  excludedRanges: exclusionRanges.optional(),
+  extractedText: nonempty.max(12000),
+  sourceChat: nonempty.max(120),
+  existingIntakeId:z.string().regex(/^IN-[A-F0-9]{16}$/).optional(),
+  completedAnalysis: nonempty.max(30000).optional(),
+  researchReview: z.object({
+    headlineTh:nonempty.max(500),translationTh:z.string().max(30000).optional(),
+    whatChangedTh:nonempty.max(6000),mechanismTh:nonempty.max(6000),
+    thesisImplicationTh:nonempty.max(6000),counterEvidenceTh:nonempty.max(6000),
+    requiredEvidenceTh:nonempty.max(6000)
+  }).strict().optional(),
+  sourceChannel:z.string().max(80).optional(),
+  attributedOrigin:z.string().max(160).optional(),
+  originalDocumentAccess:z.enum(originalDocumentAccesses).optional(),
+  acquisitionChannel:z.enum(acquisitionChannels).optional().describe("How the selected text was acquired; omission is unknown, never inferred from publisher or genre. Declared, not verified."),
+  contentRepresentation:z.enum(contentRepresentations).optional().describe("Representation of selected text, separate from document access; paraphrase is not a verbatim publisher extract. Declared, not certified."),
+  captureOnly: z.boolean().optional(),
+  sourceLanguage: z.string().max(35).nullable().optional(),
+  sourceUrl: z.string().max(1000).nullable().optional(),
+  publisher: z.string().max(160).nullable().optional(),
+  eventDate: z.string().nullable().optional(),
+  publicationDate: z.string().nullable().optional(),
+  rawAttachmentPath: z.string().max(600).nullable().optional(),
+  rawAttachmentSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+  rawAttachmentContentType: z.enum(["image/jpeg", "image/png", "image/webp", "application/pdf"]).nullable().optional(),
+  focus: z.enum(["earnings", "broker", "tam", "macro", "thesis", "general"]).optional(),
+  claim: z.object({metric: nonempty.max(140), period: nonempty.max(120), statement: z.string().min(8).max(2500),
+    value: z.string().max(150).optional(), unit: z.string().max(80).optional()}).optional(),
+  contentTypes: z.array(z.enum(["reported_fact", "earnings", "guidance", "industry_data", "macro_data",
+    "policy", "broker_rating", "broker_price_target", "broker_estimate", "analyst_opinion",
+    "market_commentary", "portfolio_snapshot", "other"])).max(12).optional(),
+  entityRoles: z.array(z.object({entity: nonempty.max(120),
+    role: z.enum(["primary_subject", "covered_company", "supplier", "customer", "competitor", "mentioned"])})).max(12).optional(),
+  themes: z.array(nonempty.max(120)).max(12).optional(),
+  brokerUpdate: z.object({
+    bank: nonempty.max(120), reportDate: z.string().max(10).optional(),
+    priorBank: z.string().max(120).optional(), priorReportDate: z.string().max(10).optional(),
+    rating: z.string().max(80).optional(), priorRating: z.string().max(80).optional(),
+    targetPrice: z.string().max(80).optional(), priorTargetPrice: z.string().max(80).optional(),
+    currency: z.string().max(20).optional(), priorCurrency: z.string().max(20).optional(),
+    targetHorizon: z.string().max(80).optional(), priorTargetHorizon: z.string().max(80).optional(),
+    estimateChanges: z.array(z.object({metric: nonempty.max(120),period: nonempty.max(120),
+      oldValue:z.string().max(80),newValue:z.string().max(80),unit:z.string().max(60)})).max(12).optional(),
+  }).optional(),
+}).strict();
+export const canonicalInputShape = canonicalBaseSchema.shape;
+export const canonicalInputSchema = canonicalBaseSchema.superRefine((v,ctx)=>{
+  if(v.captureOnly===true && (v.completedAnalysis!==undefined||v.researchReview!==undefined))
+    ctx.addIssue({code:"custom",message:"Feed Only cannot include analysis or researchReview"});
+  if(v.captureOnly!==true && !v.completedAnalysis&&!v.researchReview)
+    ctx.addIssue({code:"custom",message:"Completed analysis or typed researchReview is required outside Feed Only"});
+});
 
 const sha=(s:string)=>createHash("sha256").update(s,"utf8").digest("hex");
+export function canonicalInputBinding(input:unknown):string {
+  return sha(JSON.stringify(selectedWriteback(canonicalInputSchema.parse(input))));
+}
+export function resumeReviewOperationKey(recipeKey:string,binding:string,createReceipt:string,sourceHash:string):string {
+  return "ICW-"+sha(JSON.stringify(["same-intake-resume-v2",recipeKey,binding,createReceipt,sourceHash])).slice(0,32);
+}
 const yaml=(s:string|null|undefined)=>s==null?"null":JSON.stringify(s);
 const unique=<T>(items:T[])=>[...new Set(items)];
 const wiki=(path:string)=>`[[${path.slice(0,-3)}]]`;
@@ -122,15 +197,15 @@ export function boundResumeSourceCreateReceipt(step:CanonicalSafeEditStep):strin
 export function boundCompletedResumeReviewReceipt(step:CanonicalSafeEditStep):string|undefined {
   return completedResumeReviewReceipts.get(step);
 }
-// Only inspect completed dated TEXT pairs. A marked create is a durable
-// distinction from an older unmarked completed replay; it is never a grant
-// to create another Review. Multiple marked creates are ambiguous.
+// Inspect every completed pair, regardless of the caller's identity mode.
+// A marked create is a durable distinction from an older unmarked replay,
+// never permission to create another Review. Multiple markers are ambiguous.
 function markedCompletedReview(step:CanonicalSafeEditStep):{id:string;actor:string}|"conflict"|undefined {
   const journal=db();
   if(!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_edit_operations'").get())
     return undefined;
   const rows=journal.prepare(`SELECT id,actor FROM safe_edit_operations
-    WHERE status='written' AND after_hash=? AND json_extract(payload,'$.path')=?
+    WHERE status IN ('written','writing') AND after_hash=? AND json_extract(payload,'$.path')=?
     AND json_extract(payload,'$.change.kind')='create'
     AND json_extract(payload,'$.canonicalResumeRequired')=1 LIMIT 2`)
     .all(step.expectedSha256,step.path) as {id:string;actor:string}[];
@@ -394,32 +469,57 @@ export function buildCanonicalSafeEditWorkflow(
   // An omitted field on a receipt-backed completed replay is not new capture
   // or reclassification. Never use file existence alone to grant this exception.
   const completedPair=sourceStep.state==="verified_existing" && reviewStep?.state==="verified_existing";
-  const completedReplay=completedPair && reviewStep!==null &&
-    legacyCreateReceipt(sourceStep,true)==="verified" && legacyCreateReceipt(reviewStep,true)==="verified";
-  // A dated explicit same-intake pair is not complete merely because both
-  // files and FTS entries exist. This invariant also runs on zero-write
-  // replay. Preserve receipt-backed historical unmarked replays.
-  if(datedResume && completedPair && reviewStep){
-    let valid=completedReplay;
-    const marked=valid?markedCompletedReview(reviewStep):undefined;
-    if(marked==="conflict")valid=false;
-    else if(marked){
-      // The read-only planner may check persisted actor lineage for an
-      // already completed pair, but never use it to authorize a new write.
-      const principal=actor??marked.actor;
-      const sourceCreate=actor?createReceipt:
-        sourceContent===proposedSourceContent?actorBoundSourceCreate(sourceStep,sourceContent,principal):undefined;
-      const reviewCreate=actorBoundSourceCreate(reviewStep,reviewContent,principal);
-      valid=Boolean(sourceCreate) && principal===marked.actor && reviewCreate===marked.id;
-      if(valid && sourceCreate){
-        resumeCreateReceipts.set(sourceStep,sourceCreate);
-        completedResumeReviewReceipts.set(reviewStep,marked.id);
+  let completedReplay=false;
+  // The same completion invariant runs for every planner caller before a
+  // saved_verified result, not just authenticated explicit Apply. Resolve
+  // marked receipt lineage independently of current event match count and
+  // independently of whether the caller supplied an existingIntakeId.
+  if(completedPair && reviewStep){
+    let valid=false;
+    let issue="same_intake_completed_receipt_lineage_unverified";
+    try{
+      completedReplay=legacyCreateReceipt(sourceStep,true)==="verified" &&
+        legacyCreateReceipt(reviewStep,true)==="verified";
+      const marked=markedCompletedReview(reviewStep);
+      if(marked==="conflict")valid=false;
+      else if(!marked){
+        // Preserve the previous unmarked historical compatibility rules.
+        valid=!datedResume || completedReplay;
+      }else{
+        const principal=actor??marked.actor;
+        const existingMode=plan.sourceIdentity.mode==="explicit_existing" || plan.sourceIdentity.mode==="linked_existing";
+        const exactSource=completedReplay && existingMode && plan.inputFormat==="text" &&
+          plan.sourceEventReview.status!=="insufficient_identity" &&
+          !plan.sourceCapture.attachmentVerified && !plan.sourceCapture.rawAttachmentPath &&
+          !plan.sourceCapture.verifiedOriginalByteSha256 &&
+          plan.sourceIdentity.existingSourcePath===rawPath &&
+          plan.sourceIdentity.existingSourceSha256===sourceStep.expectedSha256 &&
+          sourceContent===proposedSourceContent && physicalSourceMatches(sourceStep,sourceContent);
+        const sourceCreate=exactSource && principal===marked.actor?
+          actorBoundSourceCreate(sourceStep,sourceContent,principal):undefined;
+        const reviewCreate=sourceCreate?actorBoundSourceCreate(reviewStep,reviewContent,principal):undefined;
+        if(sourceCreate && reviewCreate===marked.id){
+          // Normalize through the same canonical schema/selected input used
+          // when issuing the original marked operation. A linked-only replay
+          // may reconstruct the *server-resolved* explicit ID for proof, not
+          // for admission, and may not alter any other bound field.
+          const binding=canonicalInputBinding({...input,existingIntakeId:plan.planId});
+          valid=marked.id===resumeReviewOperationKey(
+            reviewStep.receiptKey,binding,sourceCreate,sourceStep.expectedSha256);
+          if(valid){
+            resumeCreateReceipts.set(sourceStep,sourceCreate);
+            completedResumeReviewReceipts.set(reviewStep,marked.id);
+            sourceStep.receiptKey=sourceCreate;
+            reviewStep.receiptKey=marked.id;
+          }else issue="same_intake_completed_receipt_binding_changed";
+        }
       }
-    }
+    }catch{/* Unavailable or malformed journal/binding evidence cannot certify completion. */}
     if(!valid){
+      completedReplay=false;
       sourceStep.state="hold_conflict";
       sourceStep.safeEditRequest=null;
-      provenanceIssues.push("same_intake_completed_receipt_lineage_unverified");
+      provenanceIssues.push(issue);
     }
   }
   if(acquisition==="unknown" && !(input.acquisitionChannel===undefined && input.contentRepresentation===undefined && completedReplay))

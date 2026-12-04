@@ -6,73 +6,13 @@
  * a failed review never rolls back or overwrites a successfully saved source.
  */
 import { createHash } from "node:crypto";
-import { exclusionRanges, selectedWriteback } from "../research-minimization";
+import { selectedWriteback } from "../research-minimization";
 import { z } from "zod";
-import { planInvestmentWriteback, acquisitionChannels, contentRepresentations, originalDocumentAccesses } from "../vault/investment-writeback-router";
+import { planInvestmentWriteback } from "../vault/investment-writeback-router";
 import { apply, preview, status, writtenOperationFor } from "../safe-edit/engine";
 import { withPausedSync } from "../safe-edit/sync";
-import { boundResumeSourceCreateReceipt, boundCompletedResumeReviewReceipt, requiresDatedSourceResume, type CanonicalSafeEditWorkflow, type CanonicalSafeEditStep } from "../vault/canonical-writeback-workflow";
-
-const nonempty = z.string().min(1);
-const canonicalBaseSchema = z.object({
-  domain: z.enum(["company", "industry", "macro", "asset"]),
-  entities: z.array(z.string().min(1).max(120)).min(1).max(6),
-  topic: nonempty.max(250),
-  inputFormat: z.enum(["text", "screenshot", "pdf", "mixed"]),
-  sourceKind: z.enum(["broker_research", "issuer_release", "regulatory_filing", "news_media",
-    "user_commentary", "archived_chat", "social_repost", "industry_research", "official_macro", "unknown"]),
-  excludedRanges: exclusionRanges.optional(),
-  extractedText: nonempty.max(12000),
-  sourceChat: nonempty.max(120),
-  existingIntakeId:z.string().regex(/^IN-[A-F0-9]{16}$/).optional(),
-  completedAnalysis: nonempty.max(30000).optional(),
-  researchReview: z.object({
-    headlineTh:nonempty.max(500),translationTh:z.string().max(30000).optional(),
-    whatChangedTh:nonempty.max(6000),mechanismTh:nonempty.max(6000),
-    thesisImplicationTh:nonempty.max(6000),counterEvidenceTh:nonempty.max(6000),
-    requiredEvidenceTh:nonempty.max(6000)
-  }).strict().optional(),
-  sourceChannel:z.string().max(80).optional(),
-  attributedOrigin:z.string().max(160).optional(),
-  originalDocumentAccess:z.enum(originalDocumentAccesses).optional(),
-  acquisitionChannel:z.enum(acquisitionChannels).optional().describe("How the selected text was acquired; omission is unknown, never inferred from publisher or genre. Declared, not verified."),
-  contentRepresentation:z.enum(contentRepresentations).optional().describe("Representation of selected text, separate from document access; paraphrase is not a verbatim publisher extract. Declared, not certified."),
-  captureOnly: z.boolean().optional(),
-  sourceLanguage: z.string().max(35).nullable().optional(),
-  sourceUrl: z.string().max(1000).nullable().optional(),
-  publisher: z.string().max(160).nullable().optional(),
-  eventDate: z.string().nullable().optional(),
-  publicationDate: z.string().nullable().optional(),
-  rawAttachmentPath: z.string().max(600).nullable().optional(),
-  rawAttachmentSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
-  rawAttachmentContentType: z.enum(["image/jpeg", "image/png", "image/webp", "application/pdf"]).nullable().optional(),
-  focus: z.enum(["earnings", "broker", "tam", "macro", "thesis", "general"]).optional(),
-  claim: z.object({metric: nonempty.max(140), period: nonempty.max(120), statement: z.string().min(8).max(2500),
-    value: z.string().max(150).optional(), unit: z.string().max(80).optional()}).optional(),
-  contentTypes: z.array(z.enum(["reported_fact", "earnings", "guidance", "industry_data", "macro_data",
-    "policy", "broker_rating", "broker_price_target", "broker_estimate", "analyst_opinion",
-    "market_commentary", "portfolio_snapshot", "other"])).max(12).optional(),
-  entityRoles: z.array(z.object({entity: nonempty.max(120),
-    role: z.enum(["primary_subject", "covered_company", "supplier", "customer", "competitor", "mentioned"])})).max(12).optional(),
-  themes: z.array(nonempty.max(120)).max(12).optional(),
-  brokerUpdate: z.object({
-    bank: nonempty.max(120), reportDate: z.string().max(10).optional(),
-    priorBank: z.string().max(120).optional(), priorReportDate: z.string().max(10).optional(),
-    rating: z.string().max(80).optional(), priorRating: z.string().max(80).optional(),
-    targetPrice: z.string().max(80).optional(), priorTargetPrice: z.string().max(80).optional(),
-    currency: z.string().max(20).optional(), priorCurrency: z.string().max(20).optional(),
-    targetHorizon: z.string().max(80).optional(), priorTargetHorizon: z.string().max(80).optional(),
-    estimateChanges: z.array(z.object({metric: nonempty.max(120),period: nonempty.max(120),
-      oldValue:z.string().max(80),newValue:z.string().max(80),unit:z.string().max(60)})).max(12).optional(),
-  }).optional(),
-}).strict();
-export const canonicalInputShape = canonicalBaseSchema.shape;
-export const canonicalInputSchema = canonicalBaseSchema.superRefine((v,ctx)=>{
-  if(v.captureOnly===true && (v.completedAnalysis!==undefined||v.researchReview!==undefined))
-    ctx.addIssue({code:"custom",message:"Feed Only cannot include analysis or researchReview"});
-  if(v.captureOnly!==true && !v.completedAnalysis&&!v.researchReview)
-    ctx.addIssue({code:"custom",message:"Completed analysis or typed researchReview is required outside Feed Only"});
-});
+import { boundResumeSourceCreateReceipt, boundCompletedResumeReviewReceipt, requiresDatedSourceResume, canonicalInputSchema, canonicalInputBinding, resumeReviewOperationKey, type CanonicalSafeEditWorkflow, type CanonicalSafeEditStep } from "../vault/canonical-writeback-workflow";
+export { canonicalInputSchema, canonicalInputShape } from "../vault/canonical-writeback-workflow";
 
 export const canonicalAuthorizationSchema = z.object({
   operationId: z.string().regex(/^[A-Za-z0-9_-]{8,80}$/),
@@ -84,12 +24,6 @@ export const canonicalApplySchema = z.object({
   planId: z.string().regex(/^IN-[A-F0-9]{16}$/),
   authorizations: z.array(canonicalAuthorizationSchema).max(2),
 }).strict();
-
-function resumeReviewOperationKey(recipeKey:string,binding:string,createReceipt:string,sourceHash:string) {
-  return "ICW-"+createHash("sha256").update(
-    JSON.stringify(["same-intake-resume-v2",recipeKey,binding,createReceipt,sourceHash])
-  ).digest("hex").slice(0,32);
-}
 
 function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
   const plan = planInvestmentWriteback(input,actor);
@@ -113,23 +47,11 @@ function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
   }
   // Bind canonical tokens to every validated, selected input field, even a
   // claim which changed no rendered note. The schema supplies stable key order.
-  const binding=createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  const binding=canonicalInputBinding(input);
   const source=workflow.steps.find(s=>s.kind==="source_intake");
   const createReceipt=source?boundResumeSourceCreateReceipt(source):undefined;
-  const review=workflow.steps.find(s=>s.kind==="canonical_review");
-  const completedMarkedReceipt=review?boundCompletedResumeReviewReceipt(review):undefined;
-  // The existing operation key already binds the validated Source create ID.
-  // Check it on completed replay too, before substituting any generic receipt.
-  if(completedMarkedReceipt && source && review &&
-    (!createReceipt || completedMarkedReceipt!==resumeReviewOperationKey(
-      review.receiptKey,binding,createReceipt,source.expectedSha256))){
-    source.state="hold_conflict";
-    source.safeEditRequest=null;
-    workflow.status="hold_conflict_or_index";
-    workflow.readyForNextNews=false;
-    workflow.analysisComplete=false;
-    workflow.qualityIssues.push("same_intake_completed_receipt_binding_changed");
-  }
+  // The shared workflow has already checked marked completion lineage for
+  // both explicit and linked intake resolution, including read-only callers.
   if(requiresDatedSourceResume(plan) && workflow.steps.some(s=>s.kind==="canonical_review"&&s.state==="needs_create") &&
     !ownSourceResume(plan,workflow))
     throw Error("Dated same-intake Review requires a verified Source create and complete discovery");
@@ -206,7 +128,7 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
   // intake cannot be planned, return an unverified HOLD, not a success.
   const isDatedReplay=args.authorizations.length===0 && args.input.captureOnly!==true &&
     args.input.inputFormat==="text" && Boolean(args.input.sourceUrl&&args.input.eventDate) &&
-    args.input.existingIntakeId===args.planId;
+    (args.input.existingIntakeId===undefined || args.input.existingIntakeId===args.planId);
   let initial:ReturnType<typeof planned>;
   try{initial=planned(args.input,actor);}
   catch(e){

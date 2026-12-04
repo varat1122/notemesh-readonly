@@ -12,7 +12,8 @@ import { reviewInvestmentClaim, type Domain, type ReviewClass } from "./investme
 import { inspectUserAttachment, type AttachmentType } from "../user-attachment-vault";
 import { planCanonicalRoutingV2, type RoutingV2, type ContentType, type EntityTag,
   type BrokerUpdate } from "./investment-routing-v2";
-import { buildCanonicalSafeEditWorkflow, type CanonicalSafeEditWorkflow } from "./canonical-writeback-workflow";
+import { buildCanonicalSafeEditWorkflow, acquisitionChannels, contentRepresentations, originalDocumentAccesses, type CanonicalSafeEditWorkflow } from "./canonical-writeback-workflow";
+export { acquisitionChannels, contentRepresentations, originalDocumentAccesses } from "./canonical-writeback-workflow";
 import type { ThaiResearchReview } from "./research-quality-m55";
 import {resolveSourceIdentityM56, type SourceIdentityResolution} from "./source-identity-m56";
 
@@ -22,11 +23,8 @@ export type IntakeFormat = "text"|"screenshot"|"pdf"|"mixed";
 export type IntakeSource = "broker_research"|"issuer_release"|"regulatory_filing"|"news_media"|"user_commentary"|"archived_chat"|"social_repost"|"industry_research"|"official_macro"|"unknown";
 // Reuse RQ-2 FIX A's acquisition vocabulary. These are declarations, not
 // publisher/claim verification, and are deliberately excluded from M5.6 identity.
-export const acquisitionChannels = ["user_submitted","assistant_retrieved","connected_provider","historical_archive","unknown"] as const;
 export type AcquisitionChannel = typeof acquisitionChannels[number];
-export const contentRepresentations = ["verbatim_text","verbatim_excerpt","transcription","paraphrase","unknown"] as const;
 export type ContentRepresentation = typeof contentRepresentations[number];
-export const originalDocumentAccesses = ["full_original","excerpt_only","text_transcription","not_obtained"] as const;
 export interface WritebackInput {
   domain:Domain;
   entities:string[];
