@@ -697,8 +697,7 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
    }))},actor);
    expect(result).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,outcome:"pending_or_blocked"});
    expect(result.steps[0]).toMatchObject({state:"hold_conflict",receiptKey:source.receiptKey});
-   expect(result.interrupted).toContain(field==="receipt"?
-    "Source create receipt could not be reverified after write":"Final verification could not be completed");
+   expect(result.interrupted).toContain("Source create receipt could not be reverified after write");
    expect(result.receipts).toHaveLength(1);
    const {status}=await import("../safe-edit/engine");
    expect(result.receipts[0]).toEqual(status(prepared.previews[0].operationId,actor));
@@ -713,11 +712,10 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
     const readOnly=await route(replayInput);
     expect(readOnly.safeEditWorkflow).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false});
     expect(readOnly.safeEditWorkflow?.steps.every(s=>s.safeEditRequest===null)).toBe(true);
-    if(field==="receipt"){
-     const again=prepareCanonicalWriteback(replayInput,actor);
-     expect(again.workflowStatus).toBe("hold_conflict_or_index");
-     expect(again.previews).toHaveLength(0);
-    }
+    const again=prepareCanonicalWriteback(replayInput,actor);
+    expect(again.workflowStatus).toBe("hold_conflict_or_index");
+    expect(again.previews).toHaveLength(0);
+    expect(again.steps.every(s=>s.state!=="needs_create")).toBe(true);
    }
    expect(fs.readFileSync(reviewPath)).toEqual(reviewBytes);
    expect(journal.prepare("SELECT count(*) AS n FROM safe_edit_operations WHERE id=? AND status='written'").get(prepared.previews[0].operationId)).toEqual({n:1});
@@ -732,6 +730,88 @@ describe("SAM TEXT same-intake continuation with a dated URL",()=>{
    expect(repairedLinked.steps[0].receiptKey).toBe(source.receiptKey);
    expect((await route(linked)).safeEditWorkflow?.status).toBe("saved_verified");
    expect(fs.readFileSync(reviewPath)).toEqual(reviewBytes);
+  }finally{vi.doUnmock("../safe-edit/sync");}
+ });
+ it("holds all completed dated replay paths when either create journal is missing or damaged, then recovers without rewriting",async()=>{
+  const {source,full,feed,bytes}=await captured();
+  full.researchReview={...full.researchReview,
+   requiredEvidenceTh:full.researchReview.requiredEvidenceTh+" "+item.sourceUrl};
+  vi.doMock("../safe-edit/sync",()=>({withPausedSync:async(run:()=>unknown)=>run()}));
+  try{
+   const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+   const prepared=prepareCanonicalWriteback(full,actor);
+   onlyReview(prepared);
+   const review=prepared.previews[0];
+   const done=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:[{
+    operationId:review.operationId,previewToken:review.previewToken,expectedHash:review.beforeHash
+   }]},actor);
+   expect(done).toMatchObject({status:"saved_verified",readyForNextNews:true});
+   const linked=linkedReplay(full);
+   const {db}=await import("../db");
+   const journal=db();
+   const reviewPath=path.join(vault,review.path);
+   const reviewBytes=fs.readFileSync(reviewPath);
+   const count=journal.prepare("SELECT count(*) AS n FROM safe_edit_operations WHERE status='written'").get();
+   for(const id of [source.receiptKey,review.operationId]){
+    const original=journal.prepare("SELECT * FROM safe_edit_operations WHERE id=?").get(id) as {
+     id:string;actor:string;payload:string;before_text:string;after_text:string;before_hash:string;
+     after_hash:string;token_hash:string;expires:number;status:string;approval:string|null;receipt:string|null};
+    for(const damage of ["missing","hash","receipt","payload"] as const){
+     if(damage==="missing")journal.prepare("DELETE FROM safe_edit_operations WHERE id=?").run(id);
+     if(damage==="hash")journal.prepare("UPDATE safe_edit_operations SET after_hash=? WHERE id=?").run("0".repeat(64),id);
+     if(damage==="receipt")journal.prepare("UPDATE safe_edit_operations SET receipt='{}' WHERE id=?").run(id);
+     if(damage==="payload")journal.prepare("UPDATE safe_edit_operations SET payload='{' WHERE id=?").run(id);
+     for(const replayInput of [full,linked]){
+      const plan=await route(replayInput);
+      expect(plan.safeEditWorkflow).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,analysisComplete:false});
+      expect(plan.safeEditWorkflow?.steps.every(s=>s.safeEditRequest===null)).toBe(true);
+      expect(prepareCanonicalWriteback(replayInput,actor)).toMatchObject({workflowStatus:"hold_conflict_or_index",previews:[],writesPerformed:false});
+      const held=await applyCanonicalWriteback({input:replayInput,planId:feed.planId,authorizations:[]},actor);
+      expect(held).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,receipts:[],outcome:"pending_or_blocked"});
+     }
+     // Only restore the synthetic journal row; do not touch the Vault pair.
+     journal.prepare(`INSERT OR REPLACE INTO safe_edit_operations
+       (id,actor,payload,before_text,after_text,before_hash,after_hash,token_hash,expires,status,approval,receipt)
+       VALUES (@id,@actor,@payload,@before_text,@after_text,@before_hash,@after_hash,@token_hash,@expires,@status,@approval,@receipt)`).run(original);
+     for(const replayInput of [full,linked]){
+      expect((await route(replayInput)).safeEditWorkflow?.status).toBe("saved_verified");
+      expect(prepareCanonicalWriteback(replayInput,actor)).toMatchObject({workflowStatus:"saved_verified",previews:[]});
+      const restored=await applyCanonicalWriteback({input:replayInput,planId:feed.planId,authorizations:[]},actor);
+      expect(restored).toMatchObject({status:"saved_verified",readyForNextNews:true,receipts:[]});
+      expect(restored.steps[0].receiptKey).toBe(source.receiptKey);
+      expect(restored.steps[1].receiptKey).toBe(review.operationId);
+     }
+     expect(fs.readFileSync(reviewPath)).toEqual(reviewBytes);
+     expect(fs.readFileSync(path.join(vault,source.path),"utf8")).toBe(bytes);
+     expect(journal.prepare("SELECT count(*) AS n FROM safe_edit_operations WHERE status='written'").get()).toEqual(count);
+    }
+   }
+  }finally{vi.doUnmock("../safe-edit/sync");}
+ });
+ it("retains the durable Review receipt if final identity re-plan actually throws after write",async()=>{
+  const {source,full,feed}=await captured();
+  vi.doMock("../safe-edit/sync",()=>({withPausedSync:async(run:()=>unknown)=>{
+   const written=run();
+   const {db}=await import("../db");
+   // Remove only the synthetic Source index entry: explicit identity
+   // resolution now throws, independently of the structured journal HOLD.
+   db().prepare("DELETE FROM notes WHERE path=?").run(source.path);
+   return written;
+  }}));
+  try{
+   const {prepareCanonicalWriteback,applyCanonicalWriteback}=await import("../mcp/canonical-writeback");
+   const prepared=prepareCanonicalWriteback(full,actor);
+   onlyReview(prepared);
+   const p=prepared.previews[0];
+   const result=await applyCanonicalWriteback({input:full,planId:feed.planId,authorizations:[{
+    operationId:p.operationId,previewToken:p.previewToken,expectedHash:p.beforeHash
+   }]},actor);
+   expect(result).toMatchObject({status:"hold_conflict_or_index",readyForNextNews:false,outcome:"pending_or_blocked"});
+   expect(result.interrupted).toContain("Final verification could not be completed");
+   expect(result.steps.every(s=>!s.readbackVerified&&!s.indexed&&!s.searchable)).toBe(true);
+   const {status}=await import("../safe-edit/engine");
+   expect(result.receipts).toEqual([status(p.operationId,actor)]);
+   expect(fs.existsSync(path.join(vault,p.path))).toBe(true);
   }finally{vi.doUnmock("../safe-edit/sync");}
  });
  it("preserves historical unmarked dated completed pairs with valid create receipts",async()=>{

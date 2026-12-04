@@ -161,6 +161,8 @@ function toStep(kind:CanonicalSafeEditStep["kind"],path:string,content:string,ta
 
 // Older canonical creates used the path and exact rendered digest as the ID.
 function legacyCreateReceipt(step: CanonicalSafeEditStep, allowBoundId = false): "absent" | "verified" | "conflict" {
+  // SQL/JSON lookup failure is conflicting evidence, never proof of absence.
+  try {
   const journal = db();
   if (!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_edit_operations'").get())
     return "absent";
@@ -178,13 +180,12 @@ function legacyCreateReceipt(step: CanonicalSafeEditStep, allowBoundId = false):
     ORDER BY (id=?) DESC LIMIT 1`).get(step.receiptKey,step.path,step.receiptKey)) as
     {status:string;after_hash:string;receipt:string|null;id:string;path:string;kind:string} | undefined;
   if (!row) return "absent";
-  try {
     const r = JSON.parse(row.receipt ?? "null");
     if (row.status === "written" && row.kind === "create" && (allowBoundId || row.id === step.receiptKey) && row.path === step.path &&
         row.after_hash === step.expectedSha256 && r?.operationId === row.id && r.path === row.path &&
         r.beforeHash === sha("") && r.afterHash === row.after_hash && r.write === "written" && r.readback === "verified" && r.reindex === "verified")
       return "verified";
-  } catch { /* An unreadable receipt cannot prove a previous write. */ }
+  } catch { /* Unreadable journal or receipt cannot prove a previous write. */ }
   return "conflict";
 }
 
@@ -200,15 +201,17 @@ export function boundCompletedResumeReviewReceipt(step:CanonicalSafeEditStep):st
 // Inspect every completed pair, regardless of the caller's identity mode.
 // A marked create is a durable distinction from an older unmarked replay,
 // never permission to create another Review. Multiple markers are ambiguous.
+// Find by path independently of after_hash: a damaged hash must not hide a
+// known marked operation behind the historical compatibility branch.
 function markedCompletedReview(step:CanonicalSafeEditStep):{id:string;actor:string}|"conflict"|undefined {
   const journal=db();
   if(!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_edit_operations'").get())
     return undefined;
   const rows=journal.prepare(`SELECT id,actor FROM safe_edit_operations
-    WHERE status IN ('written','writing') AND after_hash=? AND json_extract(payload,'$.path')=?
+    WHERE status IN ('written','writing') AND json_extract(payload,'$.path')=?
     AND json_extract(payload,'$.change.kind')='create'
     AND json_extract(payload,'$.canonicalResumeRequired')=1 LIMIT 2`)
-    .all(step.expectedSha256,step.path) as {id:string;actor:string}[];
+    .all(step.path) as {id:string;actor:string}[];
   return rows.length>1?"conflict":rows[0];
 }
 // Classify the dated explicit TEXT continuation independently of match count:
@@ -415,6 +418,10 @@ export function buildCanonicalSafeEditWorkflow(
     sourceStep.state="hold_conflict";
     sourceStep.readbackVerified=false;
   }
+  // Completion evidence is required for dated TEXT pairs regardless of
+  // identity resolution. Keep explicit-only write admission unchanged.
+  const datedCompletion=!captureOnly && plan.inputFormat==="text" &&
+    plan.sourceEventReview.status!=="insufficient_identity";
   // Source-create evidence and permission to create a Review are distinct.
   // The same verified create must remain identifiable after the new Review
   // is indexed as a second event candidate. This is NOT an admission waiver.
@@ -424,7 +431,17 @@ export function buildCanonicalSafeEditWorkflow(
     input.existingIntakeId===plan.planId && plan.sourceIdentity.mode==="explicit_existing" &&
     plan.sourceIdentity.existingSourcePath===rawPath && plan.sourceIdentity.existingSourceSha256===sourceStep.expectedSha256 &&
     sourceStep.state==="verified_existing" && sourceContent===proposedSourceContent;
-  const createReceipt=eligibleSourceIdentity && actor?actorBoundSourceCreate(sourceStep,sourceContent,actor):undefined;
+  let createReceipt:string|undefined;
+  try{
+    createReceipt=eligibleSourceIdentity && actor?actorBoundSourceCreate(sourceStep,sourceContent,actor):undefined;
+  }catch{
+    // A malformed payload can fail SQL before JSON receipt validation.
+    // Return a blocked recipe, not an exception from Prepare, and never
+    // substitute a generic operation or authorize a Review on this evidence.
+    sourceStep.state="hold_conflict";
+    sourceStep.safeEditRequest=null;
+    provenanceIssues.push("same_intake_source_create_verification_unavailable");
+  }
   if(createReceipt)resumeCreateReceipts.set(sourceStep,createReceipt);
   // Keep the previously accepted admission conditions intact: a verified
   // Source create alone cannot waive incomplete scans or other candidates.
@@ -483,8 +500,11 @@ export function buildCanonicalSafeEditWorkflow(
       const marked=markedCompletedReview(reviewStep);
       if(marked==="conflict")valid=false;
       else if(!marked){
-        // Preserve the previous unmarked historical compatibility rules.
-        valid=!datedResume || completedReplay;
+        // Absence of a marker does not establish historical completion.
+        // Both positive create receipts are mandatory for a dated TEXT pair,
+        // even when a linked caller omits the existing intake ID. Preserve
+        // historical undated/non-TEXT compatibility outside this scope.
+        valid=!datedCompletion || completedReplay;
       }else{
         const principal=actor??marked.actor;
         const existingMode=plan.sourceIdentity.mode==="explicit_existing" || plan.sourceIdentity.mode==="linked_existing";
