@@ -11,7 +11,7 @@ import { z } from "zod";
 import { planInvestmentWriteback, acquisitionChannels, contentRepresentations, originalDocumentAccesses } from "../vault/investment-writeback-router";
 import { apply, preview, status, writtenOperationFor } from "../safe-edit/engine";
 import { withPausedSync } from "../safe-edit/sync";
-import { boundResumeSourceCreateReceipt, requiresDatedSourceResume } from "../vault/canonical-writeback-workflow";
+import { boundResumeSourceCreateReceipt, boundCompletedResumeReviewReceipt, requiresDatedSourceResume, type CanonicalSafeEditWorkflow, type CanonicalSafeEditStep } from "../vault/canonical-writeback-workflow";
 
 const nonempty = z.string().min(1);
 const canonicalBaseSchema = z.object({
@@ -85,6 +85,12 @@ export const canonicalApplySchema = z.object({
   authorizations: z.array(canonicalAuthorizationSchema).max(2),
 }).strict();
 
+function resumeReviewOperationKey(recipeKey:string,binding:string,createReceipt:string,sourceHash:string) {
+  return "ICW-"+createHash("sha256").update(
+    JSON.stringify(["same-intake-resume-v2",recipeKey,binding,createReceipt,sourceHash])
+  ).digest("hex").slice(0,32);
+}
+
 function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
   const plan = planInvestmentWriteback(input,actor);
   const workflow = plan.safeEditWorkflow;
@@ -110,6 +116,20 @@ function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
   const binding=createHash("sha256").update(JSON.stringify(input)).digest("hex");
   const source=workflow.steps.find(s=>s.kind==="source_intake");
   const createReceipt=source?boundResumeSourceCreateReceipt(source):undefined;
+  const review=workflow.steps.find(s=>s.kind==="canonical_review");
+  const completedMarkedReceipt=review?boundCompletedResumeReviewReceipt(review):undefined;
+  // The existing operation key already binds the validated Source create ID.
+  // Check it on completed replay too, before substituting any generic receipt.
+  if(completedMarkedReceipt && source && review &&
+    (!createReceipt || completedMarkedReceipt!==resumeReviewOperationKey(
+      review.receiptKey,binding,createReceipt,source.expectedSha256))){
+    source.state="hold_conflict";
+    source.safeEditRequest=null;
+    workflow.status="hold_conflict_or_index";
+    workflow.readyForNextNews=false;
+    workflow.analysisComplete=false;
+    workflow.qualityIssues.push("same_intake_completed_receipt_binding_changed");
+  }
   if(requiresDatedSourceResume(plan) && workflow.steps.some(s=>s.kind==="canonical_review"&&s.state==="needs_create") &&
     !ownSourceResume(plan,workflow))
     throw Error("Dated same-intake Review requires a verified Source create and complete discovery");
@@ -117,14 +137,13 @@ function planned(input: z.infer<typeof canonicalInputSchema>,actor:string) {
     if (step.safeEditRequest) {
       // Bind the resume preview to the exact validated Source create, not
       // merely the selected input or the latest same-hash journal operation.
-      const keyInput=step.kind==="canonical_review"&&createReceipt&&source?
-        JSON.stringify(["same-intake-resume-v2",step.receiptKey,binding,createReceipt,source.expectedSha256]):
-        step.receiptKey+binding;
-      const key="ICW-"+createHash("sha256").update(keyInput).digest("hex").slice(0,32);
+      const key=step.kind==="canonical_review"&&createReceipt&&source?
+        resumeReviewOperationKey(step.receiptKey,binding,createReceipt,source.expectedSha256):
+        "ICW-"+createHash("sha256").update(step.receiptKey+binding).digest("hex").slice(0,32);
       step.receiptKey=key;
       step.safeEditRequest.operationId=key;
     } else if (step.state==="verified_existing") {
-      step.receiptKey=boundResumeSourceCreateReceipt(step) ??
+      step.receiptKey=boundResumeSourceCreateReceipt(step) ?? boundCompletedResumeReviewReceipt(step) ??
         writtenOperationFor(step.path,step.expectedSha256,actor) ?? step.receiptKey;
     }
     const allowed = step.kind === "source_intake" ? /^00_Inbox\/ChatGPT\/Investment Intake - IN-[A-F0-9]{16}\.md$/ :
@@ -167,11 +186,34 @@ export function prepareCanonicalWriteback(raw:unknown,actor:string) {
     next:"Review exact diffs and authorize apply_canonical_writeback with these tokens; no Vault notes have been written."};
 }
 
+// Failure to obtain a fresh plan cannot erase a completed engine receipt.
+// The step identities below are pre-write witnesses, NOT fresh verification.
+function heldApplyResult(planId:string,receipts:unknown[],interrupted:string|null,steps:CanonicalSafeEditStep[]=[]){
+  return {phase:"apply_verified_or_pending",planId,status:"hold_conflict_or_index",readyForNextNews:false,
+    qualityIssues:["same_intake_fresh_verification_unavailable"],
+    steps:steps.map(({kind,path,receiptKey})=>({kind,path,receiptKey,state:"hold_conflict",
+      readbackVerified:false,indexed:false,searchable:false})),
+    receipts,interrupted,protectedNotesTouched:false,perDeviceSync:"unverified",
+    outcome:"pending_or_blocked",
+    note:"Fresh verification is unavailable. Retain actual returned receipts; inspect durable status and reverify the original intake before continuing. No successful verification or additional write is implied."};
+}
+
 export async function applyCanonicalWriteback(raw:unknown,actor:string) {
   const args=canonicalApplySchema.parse(raw);
   if(args.input.excludedRanges) throw Error("Apply requires the exact selected preparedInput; review a fresh preview for changes");
   selectedWriteback(args.input);
-  const {plan,workflow}=planned(args.input,actor);
+  // A replay carries no new write authority. If its exact requested dated
+  // intake cannot be planned, return an unverified HOLD, not a success.
+  const isDatedReplay=args.authorizations.length===0 && args.input.captureOnly!==true &&
+    args.input.inputFormat==="text" && Boolean(args.input.sourceUrl&&args.input.eventDate) &&
+    args.input.existingIntakeId===args.planId;
+  let initial:ReturnType<typeof planned>;
+  try{initial=planned(args.input,actor);}
+  catch(e){
+    if(!isDatedReplay)throw e;
+    return heldApplyResult(args.planId,[],"Same-intake replay could not be reverified; inspect durable receipts");
+  }
+  const {plan,workflow}=initial;
   if(plan.planId!==args.planId) throw Error("Plan identity mismatch; original source or chronology changed");
   const pending=workflow.steps.filter(s=>s.state==="needs_create");
   const ids=pending.map(s=>s.receiptKey);
@@ -225,7 +267,15 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
   }
   // Re-plan from the unchanged source input; trust disk hash/FTS readback, not
   // mere Safe Edit success or a stale pre-write plan.
-  const after=planned(args.input,actor).workflow;
+  let after:CanonicalSafeEditWorkflow;
+  try{after=planned(args.input,actor).workflow;}
+  catch(e){
+    // Before any completed write, keep the ordinary rejection semantics
+    // except for a no-authority replay or the scoped dated continuation.
+    if(receipts.length===0 && !resumingOwnSource && !isDatedReplay)throw e;
+    return heldApplyResult(plan.planId,receipts,[interrupted,
+      "Final verification could not be completed; inspect durable receipts"].filter(Boolean).join("; "),workflow.steps);
+  }
   // The final discovery can now legitimately include the just-written Review.
   // Reverify the Source create identity separately, and never substitute a
   // same-hash rollback or a new create for the witness used to authorize it.

@@ -115,8 +115,26 @@ function legacyCreateReceipt(step: CanonicalSafeEditStep, allowBoundId = false):
 
 // Internal witness: never serialized as caller-supplied plan authority.
 const resumeCreateReceipts=new WeakMap<CanonicalSafeEditStep,string>();
+const completedResumeReviewReceipts=new WeakMap<CanonicalSafeEditStep,string>();
 export function boundResumeSourceCreateReceipt(step:CanonicalSafeEditStep):string|undefined {
   return resumeCreateReceipts.get(step);
+}
+export function boundCompletedResumeReviewReceipt(step:CanonicalSafeEditStep):string|undefined {
+  return completedResumeReviewReceipts.get(step);
+}
+// Only inspect completed dated TEXT pairs. A marked create is a durable
+// distinction from an older unmarked completed replay; it is never a grant
+// to create another Review. Multiple marked creates are ambiguous.
+function markedCompletedReview(step:CanonicalSafeEditStep):{id:string;actor:string}|"conflict"|undefined {
+  const journal=db();
+  if(!journal.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safe_edit_operations'").get())
+    return undefined;
+  const rows=journal.prepare(`SELECT id,actor FROM safe_edit_operations
+    WHERE status='written' AND after_hash=? AND json_extract(payload,'$.path')=?
+    AND json_extract(payload,'$.change.kind')='create'
+    AND json_extract(payload,'$.canonicalResumeRequired')=1 LIMIT 2`)
+    .all(step.expectedSha256,step.path) as {id:string;actor:string}[];
+  return rows.length>1?"conflict":rows[0];
 }
 // Classify the dated explicit TEXT continuation independently of match count:
 // zero matches from an incomplete scan are not evidence that a Review is new.
@@ -375,8 +393,35 @@ export function buildCanonicalSafeEditWorkflow(
   }
   // An omitted field on a receipt-backed completed replay is not new capture
   // or reclassification. Never use file existence alone to grant this exception.
-  const completedReplay=sourceStep.state==="verified_existing" && reviewStep?.state==="verified_existing" &&
+  const completedPair=sourceStep.state==="verified_existing" && reviewStep?.state==="verified_existing";
+  const completedReplay=completedPair && reviewStep!==null &&
     legacyCreateReceipt(sourceStep,true)==="verified" && legacyCreateReceipt(reviewStep,true)==="verified";
+  // A dated explicit same-intake pair is not complete merely because both
+  // files and FTS entries exist. This invariant also runs on zero-write
+  // replay. Preserve receipt-backed historical unmarked replays.
+  if(datedResume && completedPair && reviewStep){
+    let valid=completedReplay;
+    const marked=valid?markedCompletedReview(reviewStep):undefined;
+    if(marked==="conflict")valid=false;
+    else if(marked){
+      // The read-only planner may check persisted actor lineage for an
+      // already completed pair, but never use it to authorize a new write.
+      const principal=actor??marked.actor;
+      const sourceCreate=actor?createReceipt:
+        sourceContent===proposedSourceContent?actorBoundSourceCreate(sourceStep,sourceContent,principal):undefined;
+      const reviewCreate=actorBoundSourceCreate(reviewStep,reviewContent,principal);
+      valid=Boolean(sourceCreate) && principal===marked.actor && reviewCreate===marked.id;
+      if(valid && sourceCreate){
+        resumeCreateReceipts.set(sourceStep,sourceCreate);
+        completedResumeReviewReceipts.set(reviewStep,marked.id);
+      }
+    }
+    if(!valid){
+      sourceStep.state="hold_conflict";
+      sourceStep.safeEditRequest=null;
+      provenanceIssues.push("same_intake_completed_receipt_lineage_unverified");
+    }
+  }
   if(acquisition==="unknown" && !(input.acquisitionChannel===undefined && input.contentRepresentation===undefined && completedReplay))
     provenanceIssues.push("source_acquisition_unknown");
   qualityIssues.push(...provenanceIssues);
