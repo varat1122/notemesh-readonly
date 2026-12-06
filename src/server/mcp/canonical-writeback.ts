@@ -97,7 +97,7 @@ export function prepareCanonicalWriteback(raw:unknown,actor:string) {
   for(const step of workflow.steps) {
     if(step.state!=="needs_create")continue;
     if(!step.safeEditRequest) throw Error("Missing add-only recipe");
-    const p=preview(step.safeEditRequest,actor,ownSourceResume(plan,workflow));
+    const p=preview(step.safeEditRequest,actor,ownSourceResume(plan,workflow),{intakeId:plan.planId,kind:step.kind});
     if(!p.previewToken) throw Error("Safe Edit did not issue a fresh preview token");
     previews.push({kind:step.kind,expectedSha256:step.expectedSha256,...p});
   }
@@ -180,7 +180,7 @@ export async function applyCanonicalWriteback(raw:unknown,actor:string) {
                 throw Error("Same-intake continuation changed; prepare again");
               lockedSourceWitness.source=source;
             }:undefined;
-            receipts.push(apply(a,actor,revalidate));
+            receipts.push(apply(a,actor,revalidate,{intakeId:plan.planId,kind:step.kind}));
           }
           catch(e) {interrupted=e instanceof Error?e.message:"Safe Edit operation failed";break;}
         }

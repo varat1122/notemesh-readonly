@@ -2,7 +2,7 @@ import { oauthProviderResourceClient } from "@better-auth/oauth-provider/resourc
 import type { JWTPayload } from "jose";
 import { env } from "../env";
 import { serveMcp } from "./http";
-import { accessFromScopes, bearerToken, oauthClientExists } from "./auth";
+import { accessFromScopes, bearerToken, oauthClientExists, currentMarkdownPrincipal, type MarkdownAuthority } from "./auth";
 import { mcpResourceUrl, type McpEndpoint } from "./endpoint";
 
 function scopesFromJwt(jwt: JWTPayload): string[] {
@@ -72,5 +72,18 @@ export async function handleMcpWithOAuth(request: Request, endpoint: McpEndpoint
     return refused("This connector's access has been revoked.");
   }
 
-  return serveMcp(request, accessFromScopes(scopesFromJwt(jwt), `oauth:${clientId}`), endpoint);
+  // JWT grants are signed snapshots. The provider has no per-JWT revoke
+  // row. Never substitute registered or consent scopes for signed scopes.
+  const reverify: MarkdownAuthority = async () => {
+    const fresh = await verify(token, "safe-edit");
+    return () => {
+      if (!fresh || typeof fresh.exp !== "number" || !(fresh.exp * 1000 > Date.now()) ||
+          (fresh.client_id ?? fresh.azp) !== clientId ||
+          (fresh.azp !== undefined && fresh.azp !== clientId) ||
+          !currentMarkdownPrincipal(clientId, fresh.sid)) return null;
+      return accessFromScopes(scopesFromJwt(fresh), `oauth:${clientId}`);
+    };
+  };
+  return serveMcp(request, accessFromScopes(scopesFromJwt(jwt), `oauth:${clientId}`), endpoint,
+    endpoint === "safe-edit" ? reverify : undefined);
 }

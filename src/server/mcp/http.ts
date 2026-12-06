@@ -1,3 +1,4 @@
+import type { MarkdownAuthority } from "./auth";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { toReqRes, toFetchResponse } from "fetch-to-node";
 import { createMcpServer, type McpAccess } from "./server";
@@ -73,7 +74,7 @@ function forbidden(message: string): Response {
 
 // Stateless Streamable HTTP: a fresh server + transport per request. All state
 // lives in the vault/database, so nothing needs to persist between calls.
-export async function serveMcp(request: Request, access: McpAccess, endpoint: McpEndpoint = "research"): Promise<Response> {
+export async function serveMcp(request: Request, access: McpAccess, endpoint: McpEndpoint = "research", markdownAuthority?: MarkdownAuthority): Promise<Response> {
   if (endpoint === "safe-edit" && !canSafeEdit(access)) return editScopeRequired();
   if (endpoint === "save-analysis" && !canSaveAnalysis(access)) return saveScopeRequired();
   // A credential that carries neither vault scope gets nothing. The read flag
@@ -88,7 +89,7 @@ export async function serveMcp(request: Request, access: McpAccess, endpoint: Mc
 
   startLoopLagMonitor();
   if (endpoint === "research") ensureIndexerStarted();
-  const server = endpoint === "safe-edit" ? createSafeEditMcpServer(access) : endpoint === "save-analysis" ? createSaveMcpServer(access) : createMcpServer(access, {
+  const server = endpoint === "safe-edit" ? createSafeEditMcpServer(access, markdownAuthority) : endpoint === "save-analysis" ? createSaveMcpServer(access) : createMcpServer(access, {
     host: request.headers.get("host"),
     forwardedProto: request.headers.get("x-forwarded-proto"),
   });

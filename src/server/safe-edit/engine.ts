@@ -201,18 +201,36 @@ function requiresApproval(r:RecordRow) {
     return data.user_endorsed===true || data.user_endorsed==="true" || data.status==="user_endorsed";
   });
 }
-export function preview(input:unknown,actor:string,canonicalResumeRequired=false) {
-  assertEnabled();const p=previewSchema.parse(input);const t=target(p.path);p.path=t.rel;
+// This internal argument never comes from the public Safe Edit schemas.
+export type Producer = {intakeId:string;kind:"source_intake"|"canonical_review"};
+export function producerProof(producer:Producer,actor:string,id:string,path:string,afterHash:string) {
+  return sha256(JSON.stringify(["canonical-writeback/v1",producer.intakeId,producer.kind,actor,id,path,afterHash]));
+}
+export function preview(input:unknown,actor:string,canonicalResumeRequired=false,producer?:Producer) {
+  assertEnabled();
+  // Replaying a journal payload under the same actor after removing its
+  // resume flag is still an ID collision. Never accept the private field.
+  if(input && typeof input==="object" && "canonicalProducer" in input && "operationId" in input &&
+     typeof input.operationId==="string" && idSchema.safeParse(input.operationId).success &&
+     store().prepare("SELECT 1 FROM safe_edit_operations WHERE id=? AND actor=?").get(input.operationId,actor))
+    throw Error("Operation ID reused with reserved canonical producer metadata");
+  const p=previewSchema.parse(input);const t=target(p.path);p.path=t.rel;
   // The marker is server-only journal metadata, not part of the public schema.
   // It prevents a canonical resume token from being consumed through generic Apply.
-  const storedPayload=JSON.stringify(canonicalResumeRequired?{...p,canonicalResumeRequired:true}:p);
+  const payload=canonicalResumeRequired?{...p,canonicalResumeRequired:true}:p;
+  if(producer && p.change.kind!=="create")throw Error("Canonical producer requires create");
+  const storedPayload=JSON.stringify(producer && p.change.kind==="create" ? {...payload,
+    canonicalProducer:producerProof(producer,actor,p.operationId,p.path,sha256(p.change.content))}:payload);
   if(store().prepare("SELECT 1 FROM safe_edit_operations WHERE json_extract(payload,'$.path')=? AND status='writing' LIMIT 1").get(p.path)) throw Error("This path has an interrupted operation; administrator recovery required");
   const before=read(t.abs);
   if(isResearchPath(p.path)) assertResearchSelection([p,before]);
   if(p.change.kind==="create"?before!==null:before===null) throw Error("Create never overwrites; other edits require an existing note");
   const existing=store().prepare("SELECT * FROM safe_edit_operations WHERE id=?").get(p.operationId) as RecordRow|undefined;
   if(existing) {
-    if(existing.actor!==actor||existing.payload!==storedPayload) throw Error("Operation ID reused for different input or actor");
+    // An outstanding pre-upgrade preview can only be replaced by a fresh
+    // canonical prepare of the identical request, rotating the token atomically.
+    const rotateLegacy=producer && existing.status==="preview" && existing.payload===JSON.stringify(payload);
+    if(existing.actor!==actor||(existing.payload!==storedPayload&&!rotateLegacy)) throw Error("Operation ID reused for different input or actor");
     if(existing.status==="preview") {
       // A lost response must not strand a canonical source forever. Rotate the
       // one-use token for the SAME actor and payload; invalidate prior tokens
@@ -220,8 +238,8 @@ export function preview(input:unknown,actor:string,canonicalResumeRequired=false
       // refresh a written/interrupted operation or a changed on-disk target.
       if(sha256(before??"")!==existing.before_hash) throw Error("Preview version changed; operator reconciliation required");
       const nextToken=crypto.randomBytes(32).toString("hex");
-      store().prepare("UPDATE safe_edit_operations SET token_hash=?,expires=?,approval=NULL WHERE id=? AND status='preview'")
-        .run(sha256(nextToken),Date.now()+TTL,existing.id);
+      store().prepare("UPDATE safe_edit_operations SET payload=?,token_hash=?,expires=?,approval=NULL WHERE id=? AND status='preview'")
+        .run(storedPayload,sha256(nextToken),Date.now()+TTL,existing.id);
       log(existing.id,actor,"preview_token_rotated",{path:p.path});
       return {...publicPreview(row(existing.id)),previewToken:nextToken,retry:"token_rotated_previous_token_invalid"};
     }
@@ -317,17 +335,21 @@ export function status(id:string,actor:string) {
 }
 // Server-only synchronous precondition, evaluated inside the writer lock.
 // Never expose this as a tool input or use it to relax existing CAS checks.
-export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void) {
+export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void,producer?:Producer) {
   assertEnabled();const args=applySchema.parse(input),r=owned(args.operationId,actor);
   if(!crypto.timingSafeEqual(Buffer.from(sha256(args.previewToken),"hex"),Buffer.from(r.token_hash,"hex"))||args.expectedHash!==r.before_hash) throw Error("Invalid preview token or expected hash");
   if(r.status==="written") return status(r.id,actor);
   if(Date.now()>r.expires) throw Error("Preview expired; review a fresh diff");
   if(requiresApproval(r)&&!r.approval) throw Error("Explicit admin approval of this exact thesis diff is required; open approvalUrl");
-  const p=JSON.parse(r.payload) as PreviewInput & {canonicalResumeRequired?:boolean};
+  const p=JSON.parse(r.payload) as PreviewInput & {canonicalResumeRequired?:boolean;canonicalProducer?:string};
   if(p.canonicalResumeRequired===true && !revalidateBeforeWrite)
     throw Error("Canonical resume token requires canonical apply and locked revalidation");
   if(revalidateBeforeWrite && p.canonicalResumeRequired!==true)
     throw Error("Canonical resume requires a fresh marked preview");
+  const proof=producer && producerProof(producer,actor,r.id,p.path,r.after_hash);
+  if(p.canonicalProducer!==proof || (producer && (p.change.kind!=="create" || p.change.content!==r.after_text ||
+      sha256(r.after_text)!==r.after_hash || p.operationId!==r.id)))
+    throw Error("Canonical producer requires matching canonical prepare and apply");
   if(isResearchPath(p.path)) assertResearchSelection([p,r.before_text,r.after_text]);
   if(r.status==="writing") throw Error("Interrupted write: inspect receipt and backup; do not replay without recovery review");
   // Cross-process lock deliberately has no stale timeout. A crash requires
@@ -356,8 +378,11 @@ export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void
       const indexed=store().prepare("SELECT mtime,size FROM notes WHERE path=?").get(p.path) as {mtime:number;size:number}|undefined;
       receipt.reindex=indexed?.size===Buffer.byteLength(r.after_text)&&indexed.mtime===Math.round(fs.statSync(abs).mtimeMs)?"verified":"unverified";
       store().transaction(()=>{
+        // Only a completed canonical apply can attest the producer. Never
+        // include the attestation in an interrupted or preview receipt.
+        const completed=proof?{...receipt,canonicalApplied:proof}:receipt;
         if(p.evidence) store().prepare("INSERT OR IGNORE INTO safe_edit_claims VALUES(?,?,?,?,?)").run(eventKey(p.evidence),sha256(p.evidence.delta.trim()),p.path,p.evidence.verification,r.id);
-        store().prepare("UPDATE safe_edit_operations SET status='written',receipt=? WHERE id=?").run(JSON.stringify(receipt),r.id);
+        store().prepare("UPDATE safe_edit_operations SET status='written',receipt=? WHERE id=?").run(JSON.stringify(completed),r.id);
         log(r.id,actor,"written",{path:p.path,beforeHash:r.before_hash,afterHash:r.after_hash});
       })();
     } catch(e) {

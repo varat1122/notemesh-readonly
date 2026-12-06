@@ -18,6 +18,14 @@ const oversized = new Set<string>();
 // headings, links, tags, tasks — comes from markdown.ts, the same function
 // get_outline reads, so the two cannot disagree about what a heading is.
 export function parseNote(relPath: string, content: string) {
+  // Exact received bytes are archival DATA, including their YAML. Never let
+  // a supplied report register identities, trusted metadata, tasks or links.
+  // Central here so watch, explicit reindex and rebuild use the same rule.
+  if (/^07_Sources\/ChatGPT\/Attachments\/Markdown\/[a-f0-9]{64}\.md$/.test(relPath)) {
+    return { title: path.basename(relPath, ".md"), headings: [] as string[], body: content,
+      frontmatter: {}, tags: [] as string[], links: [] as string[],
+      tasks: [] as { line: number; text: string; done: boolean }[], wordCount: countWords(content) };
+  }
   const { data, body, fmOffset } = splitFrontmatter(content);
 
   // Strip control chars and bidi overrides from the display title so a
@@ -160,7 +168,7 @@ function indexFile(relPath: string, absPath: string) {
 // so index-backed tools (search, tasks, tags, links) see the change on the very
 // next call instead of waiting for the watcher's debounce (~1s). The watcher
 // still fires afterwards and is idempotent.
-export function reindexPath(relPath: string) {
+export function reindexPath(relPath: string, outgoingOnly = false) {
   try {
     const abs = path.join(env.vaultDir, relPath);
     if (!isSafeVaultPath(abs)) return;
@@ -172,7 +180,7 @@ export function reindexPath(relPath: string) {
       removeFile(relPath);
       indexAttachment(relPath, abs);
     }
-    resolveLinksFor(relPath);
+    resolveLinksFor(relPath, outgoingOnly);
   } catch (e) {
     console.error("[indexer] reindexPath failed:", e);
   }
@@ -182,11 +190,11 @@ export function reindexPath(relPath: string) {
 // plus any currently-unresolved links vault-wide (a new note may resolve them).
 // Whole-vault re-resolution is left to the debounced watcher path — doing it on
 // every write would rescan every link row in the vault.
-function resolveLinksFor(relPath: string) {
+function resolveLinksFor(relPath: string, outgoingOnly: boolean) {
   const d = db();
   const { byPathLower, byBasename } = buildPathMaps(d);
   const rows = d
-    .prepare("SELECT source_path, target FROM links WHERE source_path = ? OR resolved_path IS NULL")
+    .prepare("SELECT source_path, target FROM links WHERE source_path = ?" + (outgoingOnly ? "" : " OR resolved_path IS NULL"))
     .all(relPath) as { source_path: string; target: string }[];
   const upd = d.prepare("UPDATE links SET resolved_path = ? WHERE source_path = ? AND target = ?");
   const tx = d.transaction(() => {

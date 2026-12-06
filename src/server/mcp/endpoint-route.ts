@@ -163,7 +163,8 @@ export async function handleMcpPost(event: APIEvent, endpoint: McpEndpoint = "re
     const opaque = accessFromOpaqueOAuth(bearer);
     if (opaque) {
       clearAuthFailures(ip);
-      return configured() ? serveMcp(event.request, opaque, endpoint) : notConfigured();
+      return configured() ? serveMcp(event.request, opaque, endpoint,
+        endpoint === "safe-edit" ? async () => () => accessFromOpaqueOAuth(bearer, true) : undefined) : notConfigured();
     }
   }
 

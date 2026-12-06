@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { env } from "../env";
@@ -73,18 +74,49 @@ export interface NoteChunk {
   count: number;
   hasMore: boolean;
   truncatedForSize?: boolean;
+  mode?: "utf8-bytes";
+  byteOffset?: number;
+  nextByteOffset?: number;
+  totalBytes?: number;
 }
 
 // Line-windowed read with a byte ceiling, shaped like the paginated list tools
 // so a client can page through a large note instead of being handed all of it.
 export function readNoteRange(
   notePath: string,
-  opts: { offset?: number; limit?: number } = {},
+  opts: { offset?: number; limit?: number; byteOffset?: number } = {},
 ): NoteChunk {
-  const { path: rel, content } = readNote(notePath);
+  const abs = resolveNotePath(notePath);
+  const rel = toVaultRelative(abs);
+  const archive = /^07_Sources\/ChatGPT\/Attachments\/Markdown\/([a-f0-9]{64})\.md$/.exec(rel);
+  if (opts.byteOffset !== undefined && (!archive || opts.offset !== undefined || opts.limit !== undefined))
+    throw new VaultPathError("byteOffset requires a raw Markdown archive and no line window");
+  const content = archive ? withVaultFile(abs, ({ stat, read }) => {
+    if (stat.nlink !== 1 || stat.size > MAX_INDEX_BYTES) throw new VaultPathError("Unsafe Markdown archive");
+    const bytes = read();
+    if (bytes.includes(0) || createHash("sha256").update(bytes).digest("hex") !== archive[1])
+      throw new VaultPathError("Markdown archive digest mismatch");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  }) : readNote(notePath).content;
   const lines = content.split("\n");
   const offset = Math.max(opts.offset ?? 0, 0);
   const limit = Math.min(Math.max(opts.limit ?? DEFAULT_READ_LINES, 1), MAX_READ_LINES);
+  // If this window starts on an oversized line, switch to an exact byte
+  // stream starting at that line. count=0 means no line cursor is consumed.
+  // From here clients concatenate content verbatim and use only nextByteOffset.
+  if (archive && (opts.byteOffset !== undefined || Buffer.byteLength(lines[offset] ?? "") > MAX_READ_BYTES)) {
+    const bytes = Buffer.from(content);
+    const start = opts.byteOffset ?? Buffer.byteLength(lines.slice(0, offset).join("\n")) + (offset ? 1 : 0);
+    const continuation = (at: number) => (bytes[at] & 0xc0) === 0x80;
+    if (!Number.isSafeInteger(start) || start < 0 || start > bytes.length || continuation(start))
+      throw new VaultPathError("Invalid UTF-8 byteOffset");
+    let end = Math.min(start + MAX_READ_BYTES, bytes.length);
+    while (continuation(end)) end--;
+    return { path: rel, totalLines: lines.length, mode: "utf8-bytes", totalBytes: bytes.length,
+      offset: bytes.subarray(0,start).toString().split("\n").length - 1, count: 0,
+      byteOffset: start, nextByteOffset: end, hasMore: end < bytes.length,
+      truncatedForSize: end < bytes.length, content: bytes.subarray(start, end).toString("utf8") };
+  }
   let slice = lines.slice(offset, offset + limit);
 
   // Enforce the byte ceiling too — a few very long lines can dwarf the line cap.

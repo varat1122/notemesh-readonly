@@ -35,7 +35,7 @@ export function oauthClientExists(clientId: string): boolean {
   return Boolean(row);
 }
 
-export function accessFromOpaqueOAuth(token: string): McpAccess | null {
+export function accessFromOpaqueOAuth(token: string, currentMarkdown = false): McpAccess | null {
   const digest = crypto.createHash("sha256").update(token).digest();
   // Try both base64 alphabets/paddings the provider might use.
   const candidates = [
@@ -45,12 +45,14 @@ export function accessFromOpaqueOAuth(token: string): McpAccess | null {
     digest.toString("base64url").replace(/=+$/, ""),
   ];
   const placeholders = candidates.map(() => "?").join(",");
-  const row = db()
-    .prepare(
-      `SELECT clientId, scopes, expiresAt FROM "oauthAccessToken" WHERE token IN (${placeholders}) LIMIT 1`,
-    )
-    .get(...candidates) as { clientId: string; scopes: string; expiresAt: string | number } | undefined;
-  if (!row) return null;
+  const rows = db().prepare(
+    `SELECT clientId, scopes, expiresAt ${currentMarkdown ? ", revoked, sessionId" : ""}
+     FROM "oauthAccessToken" WHERE token IN (${placeholders}) LIMIT ${currentMarkdown ? 2 : 1}`,
+  ).all(...candidates) as { clientId: string; scopes: string; expiresAt: string | number;
+    revoked?: unknown; sessionId?: string | null }[];
+  if (rows.length !== 1) return null;
+  const row = rows[0];
+  if (currentMarkdown && (row.revoked != null || !currentMarkdownPrincipal(row.clientId, row.sessionId))) return null;
 
   const expiresAt =
     typeof row.expiresAt === "number" ? row.expiresAt : new Date(row.expiresAt).getTime();
@@ -100,4 +102,18 @@ export function accessFromScopes(scopes: string[], label: string): McpAccess {
     intake: scopes.includes("inbox:submit"),
     label,
   };
+}
+
+// Reverify asynchronously while Sync is paused, then use the returned synchronous
+// authority check inside the writer lock and immediately before publication.
+export type MarkdownAuthority = () => Promise<() => McpAccess | null>;
+
+export function currentMarkdownPrincipal(clientId: string, sessionId?: unknown): boolean {
+  if (!clientId || !db().prepare('SELECT 1 FROM "oauthClient" WHERE clientId=? AND coalesce(disabled,0)=0').get(clientId))
+    return false;
+  if (sessionId == null) return true;
+  if (typeof sessionId !== "string" || !sessionId) return false;
+  const session = db().prepare('SELECT expiresAt FROM "session" WHERE id=?').get(sessionId) as
+    { expiresAt: string | number } | undefined;
+  return !!session && new Date(session.expiresAt).getTime() > Date.now();
 }
