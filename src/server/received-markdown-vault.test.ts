@@ -167,6 +167,26 @@ async function bound(review=true,size=74455) {
 }
 
 describe("received Markdown exact bytes and bounded admission",()=>{
+  it("stores a synthetic source label byte-for-byte under exact admission",async()=>{
+    const bytes=Buffer.from("# Synthetic table\n| Source CLSA evalu@tor. US$m | 42 |\n");
+    const {storeReceivedMarkdown}=await import("./received-markdown-vault");
+    const input={base64:bytes.toString("base64"),representation};
+    expect(()=>storeReceivedMarkdown(input,access)).toThrow("MD_RETENTION_NOT_AUTHORIZED");
+    expect(fs.existsSync(path.join(vault,"07_Sources"))).toBe(false);
+    authorize(sha(bytes));
+    const result=storeReceivedMarkdown(input,access);
+    expect(result).toMatchObject({sha256:sha(bytes),byteReadbackVerified:true,indexVerified:true});
+    expect(fs.readFileSync(path.join(vault,result.path))).toEqual(bytes);
+  });
+  it.each(["analyst@example. test","analyst%40example.test","20% analyst%40example.test","Recipient ID: Canary","Email address:"])(
+    "rejects mixed source label and protected data before writing %s",async(field)=>{
+      const bytes=Buffer.from(field+"\nSource CLSA evalu@tor. US$m 2027 42");
+      authorize(sha(bytes));
+      const {storeReceivedMarkdown}=await import("./received-markdown-vault");
+      expect(()=>storeReceivedMarkdown({base64:bytes.toString("base64"),representation},access))
+        .toThrow("RESEARCH_SELECTION_REQUIRED");
+      expect(fs.existsSync(path.join(vault,"07_Sources"))).toBe(false);
+    });
   it.each([74455,91954,140000,1_000_000])("MD-A1 exact %i-byte synthetic Thai/English archive",async(size)=>{
     const {f,result,module}=await store(fixture(size));
     expect(result).toMatchObject({status:"stored_readback_index_verified",byteLength:size,indexVerified:true,duplicate:false});
