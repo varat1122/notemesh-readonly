@@ -2,7 +2,7 @@ import { oauthProviderResourceClient } from "@better-auth/oauth-provider/resourc
 import type { JWTPayload } from "jose";
 import { env } from "../env";
 import { serveMcp } from "./http";
-import { accessFromScopes, bearerToken, oauthClientExists, currentMarkdownPrincipal, type MarkdownAuthority } from "./auth";
+import { accessFromScopes, bearerToken, oauthClientExists, currentMarkdownPrincipal, refuse, type MarkdownAuthority } from "./auth";
 import { mcpResourceUrl, type McpEndpoint } from "./endpoint";
 
 function scopesFromJwt(jwt: JWTPayload): string[] {
@@ -74,13 +74,16 @@ export async function handleMcpWithOAuth(request: Request, endpoint: McpEndpoint
 
   // JWT grants are signed snapshots. The provider has no per-JWT revoke
   // row. Never substitute registered or consent scopes for signed scopes.
-  const reverify: MarkdownAuthority = async () => {
+  const reverify: MarkdownAuthority = async (observe) => {
+    if (observe) observe.kind = "JWT";
     const fresh = await verify(token, "safe-edit");
     return () => {
-      if (!fresh || typeof fresh.exp !== "number" || !(fresh.exp * 1000 > Date.now()) ||
-          (fresh.client_id ?? fresh.azp) !== clientId ||
-          (fresh.azp !== undefined && fresh.azp !== clientId) ||
-          !currentMarkdownPrincipal(clientId, fresh.sid)) return null;
+      if (!fresh) return refuse(observe, "VERIFY_FAILED");
+      if (typeof fresh.exp !== "number") return refuse(observe, "EXPIRY_INVALID");
+      if (!(fresh.exp * 1000 > Date.now())) return refuse(observe, "TOKEN_EXPIRED");
+      if ((fresh.client_id ?? fresh.azp) !== clientId ||
+          (fresh.azp !== undefined && fresh.azp !== clientId)) return refuse(observe, "CLAIM_CONFLICT");
+      if (!currentMarkdownPrincipal(clientId, fresh.sid, observe)) return null;
       return accessFromScopes(scopesFromJwt(fresh), `oauth:${clientId}`);
     };
   };

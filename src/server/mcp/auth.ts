@@ -35,7 +35,7 @@ export function oauthClientExists(clientId: string): boolean {
   return Boolean(row);
 }
 
-export function accessFromOpaqueOAuth(token: string, currentMarkdown = false): McpAccess | null {
+export function accessFromOpaqueOAuth(token: string, currentMarkdown = false, observe?: AuthorityObserver): McpAccess | null {
   const digest = crypto.createHash("sha256").update(token).digest();
   // Try both base64 alphabets/paddings the provider might use.
   const candidates = [
@@ -50,13 +50,18 @@ export function accessFromOpaqueOAuth(token: string, currentMarkdown = false): M
      FROM "oauthAccessToken" WHERE token IN (${placeholders}) LIMIT ${currentMarkdown ? 2 : 1}`,
   ).all(...candidates) as { clientId: string; scopes: string; expiresAt: string | number;
     revoked?: unknown; sessionId?: string | null }[];
-  if (rows.length !== 1) return null;
+  if (rows.length !== 1) return refuse(observe, rows.length ? "TOKEN_AMBIGUOUS" : "TOKEN_MISSING");
   const row = rows[0];
-  if (currentMarkdown && (row.revoked != null || !currentMarkdownPrincipal(row.clientId, row.sessionId))) return null;
+  if (currentMarkdown) {
+    if (observe && observe.actor !== `oauth:${row.clientId}`) return refuse(observe, "ACTOR_MISMATCH");
+    if (row.revoked != null) return refuse(observe, "TOKEN_REVOKED");
+    if (!currentMarkdownPrincipal(row.clientId, row.sessionId, observe)) return null;
+  }
 
   const expiresAt =
     typeof row.expiresAt === "number" ? row.expiresAt : new Date(row.expiresAt).getTime();
-  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+  if (!Number.isFinite(expiresAt)) return refuse(observe, "EXPIRY_INVALID");
+  if (expiresAt <= Date.now()) return refuse(observe, "TOKEN_EXPIRED");
 
   let scopes: string[] = [];
   try {
@@ -106,14 +111,40 @@ export function accessFromScopes(scopes: string[], label: string): McpAccess {
 
 // Reverify asynchronously while Sync is paused, then use the returned synchronous
 // authority check inside the writer lock and immediately before publication.
-export type MarkdownAuthority = () => Promise<() => McpAccess | null>;
+// Optional per-call observations only. No request data is serialized.
+export type AuthorityFailure = "TOKEN_AMBIGUOUS" | "TOKEN_MISSING" | "TOKEN_REVOKED" |
+  "ACTOR_MISMATCH" | "EXPIRY_INVALID" | "TOKEN_EXPIRED" | "VERIFY_FAILED" |
+  "CLAIM_CONFLICT" | "CLIENT_MISSING" | "CLIENT_DISABLED_OR_INVALID" |
+  "SESSION_INVALID" | "SESSION_MISSING" | "SESSION_PARSE_ERROR" | "SESSION_EXPIRED";
+export type AuthorityObserver = {
+  readonly actor: string;
+  kind?: "JWT" | "OPAQUE";
+  session?: "ABSENT" | "VALID";
+  failure?: AuthorityFailure;
+};
+export function refuse(observe: AuthorityObserver | undefined, reason: AuthorityFailure): null {
+  if (observe) observe.failure ??= reason;
+  return null;
+}
+export type MarkdownAuthority = (observe?: AuthorityObserver) => Promise<() => McpAccess | null>;
 
-export function currentMarkdownPrincipal(clientId: string, sessionId?: unknown): boolean {
-  if (!clientId || !db().prepare('SELECT 1 FROM "oauthClient" WHERE clientId=? AND coalesce(disabled,0)=0').get(clientId))
-    return false;
-  if (sessionId == null) return true;
-  if (typeof sessionId !== "string" || !sessionId) return false;
+export function currentMarkdownPrincipal(clientId: string, sessionId?: unknown, observe?: AuthorityObserver): boolean {
+  const fail = (reason: AuthorityFailure) => { refuse(observe, reason); return false; };
+  if (!clientId) return fail("CLIENT_MISSING");
+  if (!db().prepare('SELECT 1 FROM "oauthClient" WHERE clientId=? AND coalesce(disabled,0)=0').get(clientId)) {
+    return fail(observe && oauthClientExists(clientId) ? "CLIENT_DISABLED_OR_INVALID" : "CLIENT_MISSING");
+  }
+  if (sessionId == null) {
+    if (observe) observe.session = "ABSENT";
+    return true;
+  }
+  if (typeof sessionId !== "string" || !sessionId) return fail("SESSION_INVALID");
   const session = db().prepare('SELECT expiresAt FROM "session" WHERE id=?').get(sessionId) as
     { expiresAt: string | number } | undefined;
-  return !!session && new Date(session.expiresAt).getTime() > Date.now();
+  if (!session) return fail("SESSION_MISSING");
+  const expiry = new Date(session.expiresAt).getTime();
+  if (!Number.isFinite(expiry)) return fail("SESSION_PARSE_ERROR");
+  if (!(expiry > Date.now())) return fail("SESSION_EXPIRED");
+  if (observe) observe.session = "VALID";
+  return true;
 }

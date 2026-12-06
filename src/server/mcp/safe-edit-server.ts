@@ -1,9 +1,9 @@
-import type { MarkdownAuthority } from "./auth";
+import type { AuthorityObserver, MarkdownAuthority } from "./auth";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpAccess } from "./server";
 import { canSafeEdit, oauthChallenge } from "./endpoint";
-import { preview, apply, status } from "../safe-edit/engine";
+import { preview, apply, status, ownsCanonicalCreate } from "../safe-edit/engine";
 import { previewSchema, applySchema, operationId, properties } from "../safe-edit/schema";
 import { withPausedSync } from "../safe-edit/sync";
 import { withBoundary, fence } from "./boundary";
@@ -35,6 +35,32 @@ export function createSafeEditMcpServer(access:McpAccess,authority?:MarkdownAuth
   };
   const actor=access.label;
   const denied="MD_CURRENT_OAUTH_REQUIRED";
+  const currentFailure=(fresh:McpAccess|null)=>{
+    if (!fresh) return "CURRENT_UNAVAILABLE";
+    if (fresh.label!==actor) return "ACTOR_MISMATCH";
+    if (!canSafeEdit(fresh) || !canSafeEdit(access)) return "SCOPES_REQUIRED";
+    return null;
+  };
+  const diagnose=async(id:string)=>{
+    if (!ownsCanonicalCreate(id,actor)) throw Error("MD_DIAGNOSTIC_REFUSED");
+    const seen:AuthorityObserver={actor};
+    // Return only closed categories. Never spread the observer, access or error.
+    const result=(reason:string|null)=>({
+      outcome:reason?"HOLD":"PASS", credential:seen.kind??"UNKNOWN",
+      receiptActorMatch:true, firstFailure:reason??"NONE",
+      session:reason==="SESSION_EXPIRED"?"EXPIRED":reason==="SESSION_MISSING"?"MISSING":
+        reason==="SESSION_INVALID"?"INVALID":reason==="SESSION_PARSE_ERROR"?"PARSE_ERROR":
+        seen.session??"UNKNOWN",
+    });
+    if (!authority) return result("CALLBACK_ABSENT");
+    let check:Awaited<ReturnType<MarkdownAuthority>>;
+    try { check=await authority(seen); }
+    catch { return result("ACQUIRE_FAILED"); }
+    try {
+      const fresh=check();
+      return result(seen.failure??currentFailure(fresh));
+    } catch { return result("CURRENT_CHECK_ERROR"); }
+  };
   // Only fixed, actionable diagnostics may cross the MD response boundary.
   // Filesystem errors can contain paths learned from a persisted binding.
   const diagnostics=new Set([
@@ -59,7 +85,7 @@ export function createSafeEditMcpServer(access:McpAccess,authority?:MarkdownAuth
     const check=(current:Awaited<ReturnType<MarkdownAuthority>>)=>{
       try {
         const fresh=current();
-        if(!lost && fresh && fresh.label===actor && canSafeEdit(fresh) && canSafeEdit(access))return;
+        if(!lost && currentFailure(fresh)===null)return;
       }catch{ /* A failed authority lookup is never a grant. */ }
       lost=true;
       throw Error(denied);
@@ -168,7 +194,13 @@ export function createSafeEditMcpServer(access:McpAccess,authority?:MarkdownAuth
       contentType:z.enum(["image/jpeg","image/png","image/webp","application/pdf"]).describe("Exact recorded format")
     },annotations:{readOnlyHint:true,openWorldHint:false},...meta
   },async input=>invoke(()=>inspectUserAttachment(input)));
-  server.registerTool("get_edit_status",{description:"Read durable operation receipt: before/after hashes and independent write/readback/reindex/Sync stages. Does not prove remote or mobile arrival.",inputSchema:{operationId},annotations:{readOnlyHint:true,openWorldHint:false},...meta},async({operationId})=>invoke(()=>status(operationId,access.label)));
+  server.registerTool("get_edit_status",{
+    description:"Read durable operation receipt: before/after hashes and independent write/readback/reindex/Sync stages. Does not prove remote or mobile arrival.",
+    inputSchema:{operationId,diagnoseMarkdownAuthority:z.boolean().optional().describe(
+      "Opt in only for an owned written canonical create. Returns current OAuth diagnostics only, never past cause or permission to write.")},
+    annotations:{readOnlyHint:true,openWorldHint:false},...meta
+  },async({operationId,diagnoseMarkdownAuthority})=>invoke(()=>diagnoseMarkdownAuthority===true
+    ? diagnose(operationId) : status(operationId,access.label)));
   server.registerTool("rollback_edit",{description:"PREVIEW ONLY: restore checksum-verified backup only if target still equals previous afterHash. Never deletes a created note. Requires fresh review and apply_edit; protected thesis also requires human approval.",inputSchema:{...base,rollbackOperationId:operationId},annotations:{readOnlyHint:true,openWorldHint:false},...meta},async({rollbackOperationId,...input})=>invoke(()=>preview({...input,change:{kind:"rollback",operationId:rollbackOperationId}},access.label)));
   return server;
 }

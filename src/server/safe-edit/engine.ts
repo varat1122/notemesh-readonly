@@ -328,6 +328,29 @@ export function writtenOperationFor(path: string, afterHash: string, actor: stri
   return record?.id;
 }
 
+// Diagnostic eligibility is journal-only. Do not call store()/owned() here:
+// their lazy DDL is appropriate for ordinary status, never for this probe.
+export function ownsCanonicalCreate(id:string, actor:string):boolean {
+  if (!/^ICW-[a-f0-9]{32}$/.test(id)) return false;
+  try {
+    const r=db().prepare(`SELECT id,payload,before_text,before_hash,after_text,after_hash,receipt
+      FROM safe_edit_operations WHERE id=? AND actor=? AND status='written'`).get(id,actor) as RecordRow|undefined;
+    if (!r || r.id!==id || !r.receipt || r.before_text!=="" || r.before_hash!==sha256("") ||
+        typeof r.after_text!=="string" || sha256(r.after_text)!==r.after_hash) return false;
+    const p=JSON.parse(r.payload), a=JSON.parse(r.receipt);
+    if (p.operationId!==id || typeof p.path!=="string" || p.change?.kind!=="create" ||
+        p.change.content!==r.after_text || a.operationId!==id || a.path!==p.path ||
+        a.beforeHash!==r.before_hash || a.afterHash!==r.after_hash || a.write!=="written" ||
+        a.readback!=="verified" || a.reindex!=="verified") return false;
+    const source=/^00_Inbox\/ChatGPT\/Investment Intake - (IN-[A-F0-9]{16})\.md$/.exec(p.path);
+    const review=/^10_Knowledge\/(?:Company Research|Industry and Concepts|Macro and Markets)\/Investment Review - [^/]+ - (IN-[A-F0-9]{16})\.md$/.exec(p.path);
+    const intakeId=source?.[1] ?? review?.[1];
+    if (!intakeId) return false;
+    const proof=producerProof({intakeId,kind:source?"source_intake":"canonical_review"},actor,id,p.path,r.after_hash);
+    return p.canonicalProducer===proof && a.canonicalApplied===proof;
+  } catch { return false; }
+}
+
 export function status(id:string,actor:string) {
   const r=owned(id,actor);
   return {operationId:id,status:r.status,path:(JSON.parse(r.payload) as PreviewInput).path,
