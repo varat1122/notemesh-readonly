@@ -1,6 +1,5 @@
 import { env } from "../env";
 import crypto from "node:crypto";
-import { auth } from "../auth";
 import { db } from "../db";
 import type { McpAccess } from "./server";
 
@@ -92,6 +91,8 @@ export async function accessFromApiKey(request: Request): Promise<McpAccess | nu
     bearerToken(request);
   if (!headerKey) return null;
   try {
+    // Keep verified identity helpers independent of provider initialization.
+    const { auth } = await import("../auth");
     const res = await auth.api.verifyApiKey({ body: { key: headerKey } });
     if (res.valid && res.key) {
       return { read: true, write: false, label: `api-key:${res.key.name ?? res.key.id}` };
