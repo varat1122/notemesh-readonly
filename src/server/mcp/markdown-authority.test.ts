@@ -5,6 +5,9 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { decodeJwt } from "jose";
 
+const adminEvent=vi.hoisted(()=>({request:undefined as Request|undefined}));
+vi.mock("solid-js/web",async original=>({...await original<typeof import("solid-js/web")>(),getRequestEvent:()=>adminEvent}));
+vi.mock("@solidjs/router",()=>({json:Response.json.bind(Response),redirect:(url:string)=>new Response(url,{status:302})}));
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "md-status-"));
 const origin = "http://localhost:19874";
 process.env.DATA_DIR = root;
@@ -287,4 +290,63 @@ it("provider schema exception is masked and never eligible for PASS",async()=>{
     expect(unpack(r)).toEqual(expected("UNKNOWN","CURRENT_CHECK_ERROR"));
     expect(JSON.stringify(r)).not.toMatch(/SQLITE|disabled|oauthClient|column|ICW-/);
   } finally {sql.exec("ROLLBACK TO schema_fault; RELEASE schema_fault");}
+});
+
+it.each(["JWT","OPAQUE"])("Routine A1 A3 provider %s delegates one existing principal and rejects removed consent",async kind=>{
+  const c=await connect(scopes,kind==="JWT"?origin+"/api/safe-edit":"");
+  const {control}=await import("../markdown-admission");
+  const {handleMcpPost}=await import("./endpoint-route");
+  const session=sql.prepare("SELECT id,userId FROM session LIMIT 1").get() as {id:string;userId:string};
+  const admin=(input:unknown)=>control(session.userId,session.id,input);
+  const raw=Buffer.from("# Private report "+kind+"\nSynthetic text.\n");
+  const sha256=crypto.createHash("sha256").update(raw).digest("hex");
+  const policy="ios-private-derived/v1";
+  const assessment={sha256,byteLength:raw.length,document:"doc"+kind,version:"1",policy,
+    provenance:"local attachment",evidence:"review-1",finding:"unknown_clearance",blocked:[]};
+  const input={representation:"received-derived-markdown/v1",base64:raw.toString("base64"),assessment};
+  const send=async()=>{
+    const request=new Request(origin+"/api/safe-edit",{method:"POST",headers:{
+      host:new URL(origin).host,authorization:"Bearer "+c.accessToken,"content-type":"application/json",
+      accept:"application/json, text/event-stream","mcp-protocol-version":"2025-03-26"},
+      body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"store_received_markdown",arguments:input}})});
+    const res=await handleMcpPost({request} as Parameters<typeof handleMcpPost>[0],"safe-edit");
+    const text=await res.text();
+    return JSON.parse(text.split("\n").find(l=>l.startsWith("data:"))?.slice(5)??text).result;
+  };
+  vi.stubEnv("SAFE_EDIT_ENABLED","1");vi.stubEnv("SAFE_EDIT_SINGLE_WRITER","1");
+  vi.stubEnv("IOS_MD_RETAIN_DERIVED_SHA256","");
+  fs.mkdirSync(path.join(root,"vault"),{recursive:true});
+  try{
+    expect((await send()).isError).toBe(true);
+    admin({kind:"delegate",client:c.clientId,policy,operations:["store","bind","inspect"],
+      until:Date.now()+60000,expected:admin({kind:"status"}).sequence});
+    const ok=await send();
+    expect(ok.isError,JSON.stringify(ok.content)).not.toBe(true);
+    expect(unpack(ok)).toMatchObject({sha256,duplicate:false,indexVerified:true});
+    sql.prepare("DELETE FROM oauthConsent WHERE clientId=?").run(c.clientId);
+    expect((await send()).isError).toBe(true);
+  }finally{vi.unstubAllEnvs();}
+});
+it("Routine A4 real admin cookie and origin required for delegation RPC",async()=>{
+  const MARKDOWN_OWNER_RPC="manageMarkdownAdmission";
+  const {POST}=await import("../../routes/api/rpc/[fn]");
+  const rpc=async(session:string,from:string,command:unknown)=>{
+    const request=new Request(origin+"/api/rpc/"+MARKDOWN_OWNER_RPC,{method:"POST",headers:{
+      cookie:session,origin:from,"content-type":"application/json","x-ios-markdown-control":"1"},
+      body:JSON.stringify([command])});
+    adminEvent.request=request;
+    return POST({request,params:{fn:MARKDOWN_OWNER_RPC}} as unknown as Parameters<typeof POST>[0]);
+  };
+  const query={kind:"status"};
+  expect((await rpc("",origin,query)).status).toBe(401);
+  expect((await rpc(cookie,"https://another.invalid",query)).status).toBe(403);
+  const state=await rpc(cookie,origin,query);
+  expect(state.status).toBe(200);
+  const {sequence}= (await state.json()).result;
+  const cmd={kind:"delegate",client:fixtureClient,policy:"ios-private-derived/v1",operations:["store"],until:Date.now()+60000,expected:sequence};
+  expect((await rpc(cookie,origin,{...cmd,owner:"other"})).status).toBe(409);
+  const res=await rpc(cookie,origin,cmd);
+  expect(res.status).toBe(200);
+  expect((await res.json()).result.sequence).toBe(sequence+1);
+  expect((await rpc(cookie,origin,{kind:"revoke",expected:sequence+1})).status).toBe(200);
 });

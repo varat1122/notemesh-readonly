@@ -2,7 +2,7 @@ import { oauthProviderResourceClient } from "@better-auth/oauth-provider/resourc
 import type { JWTPayload } from "jose";
 import { env } from "../env";
 import { serveMcp } from "./http";
-import { accessFromScopes, bearerToken, oauthClientExists, currentMarkdownPrincipal, refuse, type MarkdownAuthority } from "./auth";
+import { rememberMarkdownIdentity, accessFromScopes, bearerToken, oauthClientExists, currentMarkdownPrincipal, refuse, type MarkdownAuthority } from "./auth";
 import { mcpResourceUrl, type McpEndpoint } from "./endpoint";
 
 function scopesFromJwt(jwt: JWTPayload): string[] {
@@ -74,6 +74,15 @@ export async function handleMcpWithOAuth(request: Request, endpoint: McpEndpoint
 
   // JWT grants are signed snapshots. The provider has no per-JWT revoke
   // row. Never substitute registered or consent scopes for signed scopes.
+  const verifiedAccess = (claims: JWTPayload) => {
+    const access=accessFromScopes(scopesFromJwt(claims), `oauth:${clientId}`);
+    if(endpoint==="safe-edit" && claims.iss===env.baseUrl+"/api/auth" &&
+       (claims.azp===undefined || claims.azp===clientId) &&
+       (claims.client_id===undefined || claims.client_id===clientId) &&
+       typeof claims.exp==="number" && claims.exp*1000>Date.now())
+      rememberMarkdownIdentity(access,"JWT",claims.sub,clientId,claims.sid,claims.iss);
+    return access;
+  };
   const reverify: MarkdownAuthority = async (observe) => {
     if (observe) observe.kind = "JWT";
     const fresh = await verify(token, "safe-edit");
@@ -84,9 +93,9 @@ export async function handleMcpWithOAuth(request: Request, endpoint: McpEndpoint
       if ((fresh.client_id ?? fresh.azp) !== clientId ||
           (fresh.azp !== undefined && fresh.azp !== clientId)) return refuse(observe, "CLAIM_CONFLICT");
       if (!currentMarkdownPrincipal(clientId, fresh.sid, observe)) return null;
-      return accessFromScopes(scopesFromJwt(fresh), `oauth:${clientId}`);
+      return verifiedAccess(fresh);
     };
   };
-  return serveMcp(request, accessFromScopes(scopesFromJwt(jwt), `oauth:${clientId}`), endpoint,
+  return serveMcp(request, verifiedAccess(jwt), endpoint,
     endpoint === "safe-edit" ? reverify : undefined);
 }

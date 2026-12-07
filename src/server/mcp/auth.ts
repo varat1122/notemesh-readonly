@@ -1,3 +1,4 @@
+import { env } from "../env";
 import crypto from "node:crypto";
 import { auth } from "../auth";
 import { db } from "../db";
@@ -45,11 +46,17 @@ export function accessFromOpaqueOAuth(token: string, currentMarkdown = false, ob
     digest.toString("base64url").replace(/=+$/, ""),
   ];
   const placeholders = candidates.map(() => "?").join(",");
+  // Read identity and scope in the same snapshot. Old tables without a
+  // user relation can still serve legacy requests, never routine admission.
+  const columns=db().prepare("PRAGMA table_info(oauthAccessToken)").all() as {name:string}[];
+  const bound=["userId","sessionId","revoked"].every(k=>columns.some(c=>c.name===k));
   const rows = db().prepare(
-    `SELECT clientId, scopes, expiresAt ${currentMarkdown ? ", revoked, sessionId" : ""}
-     FROM "oauthAccessToken" WHERE token IN (${placeholders}) LIMIT ${currentMarkdown ? 2 : 1}`,
+    `SELECT clientId, scopes, expiresAt ${bound?", userId, sessionId, revoked":currentMarkdown?", revoked, sessionId":""}
+     FROM "oauthAccessToken" WHERE token IN (${placeholders}) LIMIT 2`,
   ).all(...candidates) as { clientId: string; scopes: string; expiresAt: string | number;
-    revoked?: unknown; sessionId?: string | null }[];
+    revoked?: unknown; sessionId?: string | null;userId?:string }[];
+  const unique=rows.length===1;
+  if(!currentMarkdown && rows.length>1)rows.length=1; // preserve ordinary non-MD behavior
   if (rows.length !== 1) return refuse(observe, rows.length ? "TOKEN_AMBIGUOUS" : "TOKEN_MISSING");
   const row = rows[0];
   if (currentMarkdown) {
@@ -70,7 +77,10 @@ export function accessFromOpaqueOAuth(token: string, currentMarkdown = false, ob
   } catch {
     scopes = String(row.scopes).split(/[\s,]+/).filter(Boolean);
   }
-  return accessFromScopes(scopes, `oauth:${row.clientId}`);
+  const access=accessFromScopes(scopes, `oauth:${row.clientId}`);
+  if(unique && bound && row.revoked==null)
+    rememberMarkdownIdentity(access,"opaque",row.userId,row.clientId,row.sessionId,env.baseUrl+"/api/auth");
+  return access;
 }
 
 // Resolve MCP request credentials: an API key (Authorization: Bearer or
@@ -148,3 +158,16 @@ export function currentMarkdownPrincipal(clientId: string, sessionId?: unknown, 
   if (observe) observe.session = "VALID";
   return true;
 }
+
+// Only the verified credential paths populate this side channel. Object spreads,
+// RPC arguments and MCP inputs cannot copy it into an authenticated request.
+type Identity = Readonly<{kind:"JWT"|"opaque"; owner:string; client:string; sid:string; issuer:string}>;
+const principals = new WeakMap<McpAccess,Identity>();
+export function rememberMarkdownIdentity(access:McpAccess,kind:Identity["kind"],owner:unknown,
+  client:string,sid:unknown,issuer:unknown) {
+  if(typeof owner==="string" && owner && typeof sid==="string" && sid &&
+    typeof issuer==="string" && issuer && client && access.label==="oauth:"+client)
+    principals.set(access,Object.freeze({kind,owner,client,sid,issuer}));
+  return access;
+}
+export function markdownIdentity(access:McpAccess) { return principals.get(access); }

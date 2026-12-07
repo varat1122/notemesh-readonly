@@ -378,3 +378,17 @@ export async function reauth(input: { email?: string; password?: string; mfa?: s
     syncBackend().resetAndStart();
   return { ok: true };
 }
+
+// One-time private Markdown delegation. The caller cannot supply account
+// or admin session identity. Bearer-only requests are never sufficient.
+export async function manageMarkdownAdmission(input: unknown) {
+  "use server";
+  const session = await requireAdmin();
+  const req = getRequestEvent()!.request;
+  if (req.method !== "POST" || req.headers.get("origin") !== new URL(env.baseUrl).origin ||
+      req.headers.has("authorization") || req.headers.get("x-ios-markdown-control") !== "1")
+    throw new Response("Forbidden", { status: 403 });
+  const { control } = await import("./markdown-admission");
+  try { return control(session.user.id, session.session.id, input); }
+  catch { throw new Response("Admission control refused", {status:409}); }
+}

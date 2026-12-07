@@ -342,3 +342,206 @@ it.each(["absent","reject on entry","reject at disclosure"])("F1 residual capabi
     if(mode==="reject at disclosure")expect(calls).toBe(2);
   }finally{await client.close();await server.close();}
 });
+
+const policy="ios-private-derived/v1",client="synthetic-md-tools";
+const routine={...args,assessment:{policy,document:"doc",version:"1",sha256:digest,byteLength:bytes.length,
+  provenance:"test upload",evidence:"fixture review 1",finding:"generic_notice",blocked:[] as string[]}};
+async function delegate(operations=["store","bind","inspect"]){
+  const {SINGLE_ADMIN_TRIGGER}=await import("../claim");
+  sql.exec(`CREATE TABLE user(id TEXT PRIMARY KEY); INSERT INTO user VALUES('owner');
+    ${SINGLE_ADMIN_TRIGGER}
+    ALTER TABLE oauthClient ADD COLUMN id TEXT DEFAULT 'registration';
+    ALTER TABLE session ADD COLUMN userId TEXT DEFAULT 'owner';
+    ALTER TABLE oauthAccessToken ADD COLUMN userId TEXT DEFAULT 'owner';
+    CREATE TABLE oauthConsent(id TEXT, clientId TEXT, userId TEXT, referenceId TEXT, scopes TEXT);
+    INSERT INTO oauthConsent VALUES('consent','synthetic-md-tools','owner',NULL,'vault:read vault:edit');`);
+  vi.stubEnv("IOS_MD_RETAIN_DERIVED_SHA256","");
+  const {control}=await import("../markdown-admission");
+  const admin=(cmd:Record<string,unknown>)=>control("owner","md-sid",{...cmd,expected:control("owner","md-sid",{kind:"status"}).sequence});
+  admin({kind:"delegate",client,operations,policy,until:Date.now()+120000});
+  return admin;
+}
+const storeRoutine=(input:unknown=routine)=>route(opaque,"store",input);
+async function blockedCall(p:ReturnType<typeof route>){
+  const {result}=await p;
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result)).not.toContain(digest);
+}
+it("Routine A2 exact digest, length, representation, PDF and non-delegated assertions",async()=>{
+  await delegate();
+  for(const patch of [{sha256:"b".repeat(64)},{byteLength:1},{policy:"other"},{blocked:["inspect"]}])
+    await blockedCall(storeRoutine({...routine,assessment:{...routine.assessment,...patch}}));
+  const pdf=Buffer.from("%PDF-1.7\nfixture");
+  await blockedCall(storeRoutine({...routine,base64:pdf.toString("base64"),assessment:{...routine.assessment,
+    byteLength:pdf.length,sha256:createHash("sha256").update(pdf).digest("hex")}}));
+  await blockedCall(storeRoutine({...routine,representation:"original"}));
+  await blockedCall(storeRoutine({...args,allow:true}));
+  expect(snapshot().files).toHaveLength(0);
+});
+it.each(["owner","session","client","consent","ambiguous","expired","trigger","instance","registration","token"])(
+  "Routine A3 rejects wrong or stale %s",async what=>{
+    await delegate();
+    const changes:Record<string,string>={
+      owner:"UPDATE oauthAccessToken SET userId='other'",session:"UPDATE session SET userId='other'",
+      client:"UPDATE oauthClient SET disabled=1",consent:"UPDATE oauthConsent SET scopes='vault:read'",
+      ambiguous:"INSERT INTO oauthConsent SELECT * FROM oauthConsent",expired:"UPDATE session SET expiresAt=1",
+      trigger:"DROP TRIGGER single_admin",registration:"UPDATE oauthClient SET id='new'",
+      token:"UPDATE oauthAccessToken SET sessionId=NULL",instance:"SELECT 1"
+    };
+    if(what==="instance")vi.stubEnv("BASE_URL","http://localhost:9999");
+    sql.exec(changes[what]);
+    await blockedCall(storeRoutine());
+    expect(snapshot().files).toHaveLength(0);
+  });
+it("Routine A4 one action only, scope cannot be broadened by caller",async()=>{
+  await delegate(["store"]);
+  expect(unpack((await storeRoutine()).result).sha256).toBe(digest);
+  await blockedCall(route(opaque,"inspect",{sha256:digest}));
+  await blockedCall(route(opaque,"bind",{sha256:digest,representation:args.representation,intakeId:"IN-1234567890ABCDEF",
+    selection:{encoding:"utf8-byte-offset",offset:0,byteLength:1}}));
+});
+it("Routine A5 specific restrictions persist and override pilot fallback",async()=>{
+  const admin=await delegate();
+  vi.stubEnv("IOS_MD_RETAIN_DERIVED_SHA256",digest);
+  const restricted={...routine,assessment:{...routine.assessment,finding:"specific_restriction",blocked:["store"]}};
+  await blockedCall(storeRoutine(restricted));
+  await blockedCall(storeRoutine(args));
+  await blockedCall(storeRoutine());
+  admin({kind:"revoke"});
+  await blockedCall(storeRoutine(args));
+  expect(snapshot().files).toHaveLength(0);
+});
+it("Routine A5 action-specific exception keeps eligible actions",async()=>{
+  await delegate();
+  const r=await storeRoutine({...routine,assessment:{...routine.assessment,finding:"specific_restriction",blocked:["bind"]}});
+  expect(unpack(r.result).sha256).toBe(digest);
+  expect(unpack((await route(opaque,"inspect",{sha256:digest})).result).byteReadbackVerified).toBe(true);
+  await blockedCall(route(opaque,"bind",{sha256:digest,intakeId:"IN-1234567890ABCDEF",representation:args.representation,
+    selection:{encoding:"utf8-byte-offset",offset:0,byteLength:2}}));
+});
+it.each(["success","error","sync","consent","session"])("Routine A6 %s post-Sync withdrawal conceals result and preserves bytes",async mode=>{
+  const admin=await delegate();
+  const pre=unpack((await storeRoutine()).result);
+  const raw=path.join(root,"vault",pre.path);
+  sync.afterRun=()=>{
+    if(mode==="consent")sql.exec("DELETE FROM oauthConsent");
+    else if(mode==="session")sql.exec("DELETE FROM session");
+    else admin({kind:"deny",operations:["store","inspect"],sha256:digest});
+    if(mode==="sync")throw Error("private detail");
+  };
+  const r=mode==="error"?await route(opaque,"inspect",{sha256:digest,intakeId:"IN-1234567890ABCDEF"}):await storeRoutine();
+  expect(r.result.isError).toBe(true);
+  expect(r.result.content[0].text).toMatch(/^MD_(RETENTION_NOT_AUTHORIZED_FOR_EXACT_DERIVED_BYTES|CURRENT_OAUTH_REQUIRED)$/);
+  expect(fs.readFileSync(raw)).toEqual(bytes);
+});
+it("Routine A7 version separation, retry without overwrite and conflicting revision",async()=>{
+  await delegate();
+  const first=unpack((await storeRoutine()).result);
+  const retry=unpack((await storeRoutine({...routine,filename:"alias.md"})).result);
+  expect(retry).toMatchObject({duplicate:true,path:first.path});
+  const revision=Buffer.concat([bytes,Buffer.from("v2\n")]);
+  const next={...routine,base64:revision.toString("base64"),assessment:{...routine.assessment,version:"2",
+    sha256:createHash("sha256").update(revision).digest("hex"),byteLength:revision.length}};
+  expect(unpack((await storeRoutine(next)).result).path).not.toBe(first.path);
+  const third=Buffer.from("Another revision");
+  await blockedCall(storeRoutine({...next,base64:third.toString("base64"),assessment:{...next.assessment,
+    sha256:createHash("sha256").update(third).digest("hex"),byteLength:third.length}}));
+  expect(fs.readFileSync(path.join(root,"vault",first.path))).toEqual(bytes);
+});
+it("Routine A8 bind seeded written receipt, continuation, links and tampering without Apply",async()=>{
+  await delegate();
+  const intakeId="IN-1234567890ABCDEF",operationId="ICW-"+"a".repeat(32);
+  const rel="00_Inbox/ChatGPT/Investment Intake - "+intakeId+".md";
+  const {producerProof,sha256,status}=await import("../safe-edit/engine");
+  const selected=bytes.toString().trim(),h=sha256(selected);
+  const content=["---","type: investment_source_intake","intake_id: "+intakeId,"source_text_sha256: "+h,
+    "selected_text_sha256: "+h,"---","# Synthetic source","## Preserved source text","","```text",selected,"```","","## Evidence boundary",""].join("\n");
+  const file=path.join(root,"vault",rel);
+  fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,content);
+  (await import("../vault/indexer")).reindexPath(rel);
+  try{status(operationId,good.label);}catch{ /* initialize journal */ }
+  const beforeHash=sha256(""),afterHash=sha256(content);
+  const proof=producerProof({kind:"source_intake",intakeId},good.label,operationId,rel,afterHash);
+  const payload={operationId,path:rel,change:{kind:"create",content},canonicalProducer:proof};
+  const receipt={operationId,path:rel,beforeHash,afterHash,write:"written",readback:"verified",reindex:"verified",canonicalApplied:proof};
+  sql.prepare("INSERT INTO safe_edit_operations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(operationId,good.label,
+    JSON.stringify(payload),"",content,beforeHash,afterHash,"",0,"written",null,JSON.stringify(receipt));
+  const bind={intakeId,sha256:digest,representation:args.representation,selection:{encoding:"utf8-byte-offset",offset:0,byteLength:bytes.length-1}};
+  expect(unpack((await storeRoutine()).result).indexVerified).toBe(true);
+  for(const duplicate of [false,true]){
+    const r=await route(opaque,"bind",bind);
+    expect(r.result.isError,JSON.stringify(r.result.content)).not.toBe(true);
+    expect(unpack(r.result)).toMatchObject({duplicate,linksVerified:true,sourceReceiptId:operationId});
+  }
+  expect(unpack((await route(opaque,"inspect",{sha256:digest,intakeId})).result).linksVerified).toBe(true);
+  sql.exec("UPDATE safe_edit_operations SET receipt='{}'");
+  await blockedCall(route(opaque,"inspect",{sha256:digest,intakeId}));
+  expect(fs.readFileSync(file,"utf8")).toBe(content);
+});
+it("Routine A3 signed JWT with missing or conflicting sub cannot use a valid session",async()=>{
+  await delegate();
+  const missing=await (await signed())();
+  await blockedCall(route(missing,"store",routine));
+  const sign=async(sub:string)=>new SignJWT({client_id:client,scope:"vault:read vault:edit",sid:"md-sid",sub})
+    .setProtectedHeader({alg:"ES256",kid:"md-local",typ:"at+jwt"}).setIssuedAt().setExpirationTime("120s")
+    .setIssuer(origin+"/api/auth").setAudience(origin+"/api/safe-edit").sign((await signingKey).privateKey);
+  await blockedCall(route(await sign("another"),"store",routine));
+  expect(snapshot().files).toHaveLength(0);
+  expect(unpack((await route(await sign("owner"),"store",routine)).result).indexVerified).toBe(true);
+});
+it("Routine A9 post-write audit fault, restart, retry and rollback refusal retain bytes",async()=>{
+  await delegate();
+  sql.exec(`CREATE TEMP TRIGGER fail_observation BEFORE INSERT ON settings
+    WHEN new.key GLOB 'ios.md.v1/0*' AND json_extract(new.value,'$.kind')='observed'
+    BEGIN SELECT RAISE(ABORT,'fault'); END;`);
+  await blockedCall(storeRoutine());
+  const file=path.join(root,"vault","07_Sources/ChatGPT/Attachments/Markdown",digest+".md");
+  const before=fs.statSync(file);
+  expect(fs.readFileSync(file)).toEqual(bytes);
+  sql.close();vi.resetModules();sql=(await import("../db")).db();
+  const retry=unpack((await storeRoutine()).result);
+  expect(retry).toMatchObject({duplicate:true,indexVerified:true});
+  expect(fs.statSync(file).ino).toBe(before.ino);
+  const {control}=await import("../markdown-admission");
+  const state=()=>control("owner","md-sid",{kind:"status"});
+  control("owner","md-sid",{kind:"revoke",expected:state().sequence});
+  expect(state().legacyRollbackSafe).toBe(false);
+  vi.stubEnv("IOS_MD_RETAIN_DERIVED_SHA256",digest);
+  await blockedCall(storeRoutine(args));
+  expect(fs.readFileSync(file)).toEqual(bytes);
+});
+it("Routine A8 revoke routine only keeps a separate untouched pilot, explicit deny wins",async()=>{
+  const admin=await delegate();
+  vi.stubEnv("IOS_MD_RETAIN_DERIVED_SHA256",digest);
+  admin({kind:"revoke"});
+  expect(unpack((await storeRoutine(args)).result).sha256).toBe(digest);
+  admin({kind:"deny",operations:["inspect"],sha256:digest});
+  await blockedCall(route(opaque,"inspect",{sha256:digest}));
+});
+it("Routine A6 first commit retained when delegation revoked before success response",async()=>{
+  const admin=await delegate();
+  sync.afterRun=()=>{admin({kind:"revoke"});};
+  await blockedCall(storeRoutine());
+  const raw=path.join(root,"vault","07_Sources/ChatGPT/Attachments/Markdown",digest+".md");
+  expect(fs.readFileSync(raw)).toEqual(bytes);
+  vi.stubEnv("IOS_MD_RETAIN_DERIVED_SHA256",digest);
+  sync.afterRun=()=>{};
+  await blockedCall(storeRoutine(args));
+});
+it("Routine A5 conflict remains held on retry even with legacy digest",async()=>{
+  await delegate();
+  const hold={...routine,assessment:{...routine.assessment,finding:"identity_conflict",blocked:["store","bind","inspect"]}};
+  await blockedCall(storeRoutine(hold));
+  vi.stubEnv("IOS_MD_RETAIN_DERIVED_SHA256",digest);
+  await blockedCall(storeRoutine(args));
+  await blockedCall(storeRoutine());
+  expect(snapshot().files).toHaveLength(0);
+});
+it("Routine A3 a newly delegated client cannot inherit stored file authority",async()=>{
+  const admin=await delegate();
+  expect(unpack((await storeRoutine()).result).sha256).toBe(digest);
+  sql.exec("INSERT INTO oauthClient VALUES('another',0,'','another-id');UPDATE oauthAccessToken SET clientId='another';UPDATE oauthConsent SET clientId='another',id='another-consent'");
+  admin({kind:"delegate",client:"another",operations:["store","inspect"],policy,until:Date.now()+60000});
+  await blockedCall(route(opaque,"inspect",{sha256:digest}));
+  await blockedCall(storeRoutine());
+});

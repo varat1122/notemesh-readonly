@@ -67,6 +67,10 @@ const PROTECTED_RPC = [
   "reauth",
 ];
 
+// Requires the extra owner-control header and an exact same-origin session.
+// Keep separate from the ordinary protected group, which intentionally omits both.
+const OWNER_CONTROL_RPC = ["manageMarkdownAdmission"];
+
 describe("health", () => {
   it("answers without a session", async () => {
     const res = await fetch(`${server.url}/api/health`);
@@ -509,6 +513,44 @@ async function rawPost(
   });
 }
 
+describe("RPC: Markdown owner control", () => {
+  const post = (headers: Record<string, string>, command: unknown = { kind: "status" }) =>
+    rawPost(server.url, "/api/rpc/manageMarkdownAdmission", [command], {
+      Origin: server.url,
+      "X-IOS-Markdown-Control": "1",
+      ...headers,
+    });
+
+  it("requires a current authenticated session", async () => {
+    expect((await post({})).status).toBe(401);
+    expect((await post({ Cookie: "better-auth.session_token=not-a-real-token" })).status).toBe(401);
+  });
+
+  it("refuses cross-origin, bearer, and missing control header requests", async () => {
+    expect((await post({ Cookie: cookie, Origin: "https://example.invalid" })).status).toBe(403);
+    expect((await post({ Cookie: cookie, Authorization: "Bearer example" })).status).toBe(403);
+    // Use the ordinary helper here so the header really is absent.
+    expect((await rpc(server, "manageMarkdownAdmission", [{ kind: "status" }], cookie)).status).toBe(403);
+    expect((await rawPost(server.url, "/api/rpc/manageMarkdownAdmission", [{ kind: "status" }], {
+      Cookie: cookie, "X-IOS-Markdown-Control": "1",
+    })).status).toBe(403);
+  });
+
+  it("permits owner status but refuses a delegation without current consent and preserves the sequence", async () => {
+    const before = await post({ Cookie: cookie });
+    expect(before.status).toBe(200);
+    expect(JSON.parse(before.body).result.sequence).toBe(0);
+    const attempt = await post({ Cookie: cookie }, {
+      kind: "delegate", client: "not-consented", policy: "ios-private-derived/v1",
+      operations: ["store"], until: Date.now() + 60_000, expected: 0,
+    });
+    expect(attempt.status).toBe(409);
+    const after = await post({ Cookie: cookie });
+    expect(after.status).toBe(200);
+    expect(JSON.parse(after.body).result).toEqual(JSON.parse(before.body).result);
+  });
+});
+
 describe("the RPC surface is fully accounted for", () => {
   const routeSource = () =>
     readFileSync("src/routes/api/rpc/[fn].ts", "utf8");
@@ -530,13 +572,17 @@ describe("the RPC surface is fully accounted for", () => {
     return out;
   }
 
-  it("classifies every published procedure as public or protected", () => {
-    // Guards the two lists above against drift: a procedure in neither is
-    // untested, and one in PUBLIC by mistake is unguarded.
-    const listed = new Set([...PUBLIC_RPC, ...PROTECTED_RPC]);
+  it("classifies every published procedure as public, protected, or owner-control", () => {
+    // Every published name must be covered by exactly one group. The extra
+    // owner-control guard has a distinct HTTP contract, not a public exception.
+    const classified = [...PUBLIC_RPC, ...PROTECTED_RPC, ...OWNER_CONTROL_RPC];
+    const listed = new Set(classified);
     const mapped = mappedNames();
     expect(mapped.length).toBeGreaterThan(20);
+    expect(listed.size).toBe(classified.length);
+    expect(new Set(mapped).size).toBe(mapped.length);
     expect(mapped.filter((h) => !listed.has(h))).toEqual([]);
+    expect(classified.filter((h) => !mapped.includes(h))).toEqual([]);
     expect(mapped.length).toBe(listed.size);
   });
 

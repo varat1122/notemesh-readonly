@@ -195,6 +195,17 @@ describe("received Markdown exact bytes and bounded admission",()=>{
     expect(module.inspectReceivedMarkdown({sha256:f.digest},access)).toMatchObject({indexVerified:true,byteReadbackVerified:true});
     expect(sha(selected)).not.toBe(f.digest);
   });
+  it("Routine A8 exact pilot stays available without a policy and rejects a forged assessment",async()=>{
+    const f=fixture(4096,true),{module,result}=await store(f);
+    expect(result.indexVerified).toBe(true);
+    const raw=path.join(vault,result.path);
+    expect(fs.readFileSync(raw)).toEqual(f.bytes);
+    expect(module.inspectReceivedMarkdown({sha256:f.digest},access).byteReadbackVerified).toBe(true);
+    expect(()=>module.storeReceivedMarkdown({base64:f.bytes.toString("base64"),representation,
+      assessment:{policy:"ios-private-derived/v1",document:"untrusted",version:"1",provenance:"test",evidence:"test",
+        sha256:f.digest,byteLength:f.bytes.length,finding:"ordinary",blocked:[]}},access)).toThrow();
+    expect(fs.readFileSync(raw)).toEqual(f.bytes);
+  });
   it("MD-A1 preserves BOM and CRLF exactly",async()=>{
     const f=fixture(74455),bytes=Buffer.from("\ufeff"+f.bytes.toString().replaceAll("\n","\r\n"));
     const s=await store({...f,bytes,digest:sha(bytes)});

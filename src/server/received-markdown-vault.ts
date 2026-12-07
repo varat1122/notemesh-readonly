@@ -3,9 +3,9 @@
  * use the existing Safe Edit lock and validate the current local digest gate.
  * Raw bytes, index and immutable relation are separately recoverable stages. */
 import fs from "node:fs";
-import path from "node:path";
+import {assessment,governed,type RoutineAccess} from "./markdown-admission";
 import {z} from "zod";
-import {env} from "./env";
+
 import {db} from "./db";
 import {assertEnabled,sha256,producerProof,type Producer} from "./safe-edit/engine";
 import {assertMarkdownRetention} from "./markdown-retention";
@@ -23,6 +23,7 @@ const digestSchema=z.string().regex(/^[a-f0-9]{64}$/);
 const intakeSchema=z.string().regex(/^IN-[A-F0-9]{16}$/);
 const representation=z.literal("received-derived-markdown/v1");
 export const markdownStoreSchema=z.object({
+  assessment:assessment.optional(),
   base64:z.string().min(4).max(Math.ceil(MAX_INDEX_BYTES/3)*4),
   representation,
   // Display-only; neither persisted nor used in identity, paths or permissions.
@@ -41,16 +42,12 @@ const rawPath=(digest:string)=>`${root}/${digestSchema.parse(digest)}.md`;
 const bindingPath=(id:string)=>`${root}/Bindings/${intakeSchema.parse(id)}.md`;
 const sourcePath=(id:string)=>`00_Inbox/ChatGPT/Investment Intake - ${intakeSchema.parse(id)}.md`;
 
-function guard(access:McpAccess & {assertCurrent?:()=>void},digest:string) {
+function guard(access:RoutineAccess,digest:string) {
   access.assertCurrent?.();
   assertEnabled();
   if(!canSafeEdit(access))throw Error("MD_REQUIRES_VERIFIED_READ_EDIT_OAUTH");
-  assertMarkdownRetention(digest);
-}
-function locked<T>(run:()=>T):T {
-  const lock=path.join(env.dataDir,"safe-edit.lock");
-  fs.mkdirSync(lock,{mode:0o700}); // No stale timeout or competing lock namespace.
-  try{return run();}finally{fs.rmdirSync(lock);}
+  if(access.admissionCheck)access.admissionCheck(digest);
+  else assertMarkdownRetention(digest);
 }
 function decodeUtf8(bytes:Buffer):string {
   if(bytes.length<1||bytes.length>MAX_INDEX_BYTES||bytes.includes(0))throw Error("MD_INVALID_TEXT_OR_SIZE");
@@ -216,19 +213,19 @@ const limits={representation:"received-derived-markdown/v1",publisherVerified:fa
 
 export function storeReceivedMarkdown(input:unknown,access:McpAccess) {
   const args=markdownStoreSchema.parse(input),bytes=decodeBase64(args.base64),digest=sha256(bytes);
-  guard(access,digest);
-  return locked(()=>{
+  assertEnabled();
+  return governed(access,"store",digest,access=>{
     const saved=storeReceivedMarkdownBytes(bytes,{kind:"raw",sha256:digest},()=>guard(access,digest));
     guard(access,digest);
     const raw=actualRaw(digest),indexed=ensureIndex(raw.rel,raw.text,access,digest);
     return {...limits,status:indexed?"stored_readback_index_verified":"stored_readback_verified_index_pending",
       path:raw.rel,sha256:digest,byteLength:raw.bytes.length,byteReadbackVerified:true,indexVerified:indexed,
       duplicate:saved.duplicate,binding:"not_requested"};
-  });
+  },{assessment:args.assessment,bytes});
 }
 export function bindReceivedMarkdown(input:unknown,access:McpAccess) {
-  const args=markdownBindSchema.parse(input);guard(access,args.sha256);
-  return locked(()=>{
+  const args=markdownBindSchema.parse(input);assertEnabled();
+  return governed(access,"bind",args.sha256,access=>{
     // Reopen raw + immutable canonical receipt/bytes within the shared lock.
     const p=proof(args,access),text=bindingText(p);
     if(!ensureIndex(p.raw.rel,p.raw.text,access,args.sha256)){
@@ -243,11 +240,11 @@ export function bindReceivedMarkdown(input:unknown,access:McpAccess) {
     ensureIndex(saved.path,text,access,args.sha256);
     return {...limits,sha256:args.sha256,byteLength:p.raw.bytes.length,duplicate:saved.duplicate,
       ...bindingState(proof(args,access))};
-  });
+  },undefined,args.intakeId);
 }
 export function inspectReceivedMarkdown(input:unknown,access:McpAccess) {
-  const args=markdownInspectSchema.parse(input);guard(access,args.sha256);
-  return locked(()=>{
+  const args=markdownInspectSchema.parse(input);assertEnabled();
+  return governed(access,"inspect",args.sha256,access=>{
     guard(access,args.sha256);
     const raw=actualRaw(args.sha256);
     const base={...limits,path:raw.rel,sha256:args.sha256,byteLength:raw.bytes.length,
@@ -267,5 +264,5 @@ export function inspectReceivedMarkdown(input:unknown,access:McpAccess) {
     const state=bindingState(p);
     guard(access,args.sha256);
     return {...base,...state};
-  });
+  },undefined,args.intakeId);
 }

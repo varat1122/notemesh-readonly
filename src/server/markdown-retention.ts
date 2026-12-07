@@ -4,3 +4,8 @@ export function assertMarkdownRetention(digest: string) {
   if (!/^[a-f0-9]{64}$/.test(digest) || entries.some(x => !/^[a-f0-9]{64}$/.test(x)) ||
       !entries.includes(digest)) throw Error("MD_RETENTION_NOT_AUTHORIZED_FOR_EXACT_DERIVED_BYTES");
 }
+
+export function legacyMarkdownDigest(digest:string) {
+  try { assertMarkdownRetention(digest); return true; }
+  catch { return false; }
+}

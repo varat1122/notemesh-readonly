@@ -63,7 +63,11 @@ type Handler = (...args: never[]) => Promise<unknown>;
  * a request loads only the module it needs, and a module that throws on import
  * cannot take the others down with it.
  */
+// This control always requires an authenticated same-origin owner session
+// plus the explicit control header. Covered by the admission route tests.
+const MARKDOWN_OWNER_RPC = "manageMarkdownAdmission";
 const HANDLERS: Record<string, () => Promise<Handler>> = {
+  manageMarkdownAdmission: async () => (await import("~/server/admin")).manageMarkdownAdmission,
   // ---- Dashboard ----
   getSetupPage: async () => (await import("~/server/admin")).getSetupPage,
   getKeysPage: async () => (await import("~/server/admin")).getKeysPage,
@@ -171,7 +175,8 @@ export async function POST(event: APIEvent) {
     return json({ error: "bad_request", message: "Invalid procedure name." }, { status: 400 });
   }
 
-  if (!originAllowed(event.request)) {
+  if ((fn === MARKDOWN_OWNER_RPC && (event.request.headers.has("authorization") ||
+      event.request.headers.get("x-ios-markdown-control") !== "1")) || !originAllowed(event.request)) {
     return json(
       { error: "forbidden", message: "Cross-origin requests are not accepted here." },
       { status: 403 },
