@@ -36,8 +36,12 @@ async function grant(cookie,ownerId,label){
 try{
  check('isolated nonroot and disabled runtime writers',process.getuid?.()===1000&&/^\d+$/.test(runId)&&process.env.DATA_DIR===root&&fs.readdirSync('/sys/class/net').join(',')==='lo'&&['SAFE_EDIT_ENABLED','SAFE_EDIT_SINGLE_WRITER','CLOUD_INTAKE','MARKET_PRICES_ENABLED','MARKET_PRICES_DRIVE_SINGLE_WRITER','RESET_ADMIN_FLOW'].every(k=>process.env[k]==='0')&&!fs.existsSync(root+'/vault/.git'));
  if(mode==='setup'){
-   check('fresh fixture',!fs.existsSync(authPath)&&!fs.existsSync(seedPath)&&fs.readdirSync(root+'/vault').length===0);
+   // DB initialization on the first health request creates the vault directory.
+   current='fresh boot health before inspecting vault';
    await health(false);
+   current='fresh fixture directory and markers';
+   const freshVault=fs.lstatSync(root+'/vault');
+   check('fresh fixture',freshVault.isDirectory()&&!freshVault.isSymbolicLink()&&!fs.existsSync(root+'/vault/.git')&&!fs.existsSync(authPath)&&!fs.existsSync(seedPath)&&fs.readdirSync(root+'/vault').length===0);
    const sign=await post('/api/auth/sign-up/email',{email:'ios576@example.com',password:randomBytes(24).toString('hex'),name:'Synthetic only'});
    const cookie=sign.headers.get('set-cookie')?.split(';')[0];check('synthetic admin claim',sign.status>=200&&sign.status<300&&!!cookie);
    const id=await req('/api/auth/get-session',{headers:{Cookie:cookie}});const ownerId=id.json?.user?.id,sessionId=id.json?.session?.id;
@@ -76,4 +80,4 @@ try{
    const snapshot={data,hashes};const prior=root+'/.ios576-before-restart.json';
    if(mode==='before-restart')write(prior,snapshot);else check('same logical receipt/file/index snapshot after Docker restart',JSON.stringify(JSON.parse(fs.readFileSync(prior,'utf8')))===JSON.stringify(snapshot));
  }else throw Error('unexpected mode');
-}catch{console.error(JSON.stringify({stage:mode,case:current,pass:false,disposition:'HOLD',diagnostic:'details withheld to avoid printing fixture credentials'}));process.exitCode=1}
+}catch(e){const allowedCodes=['ENOENT','EACCES','EPERM','ENOTDIR','EEXIST','EBUSY','SQLITE_BUSY','SQLITE_ERROR','ECONNREFUSED'];const errorCode=allowedCodes.includes(e?.code)?e.code:'UNCLASSIFIED';console.error(JSON.stringify({stage:mode,case:current,pass:false,disposition:'HOLD',errorCode,diagnostic:'raw exception withheld to avoid printing fixture credentials'}));process.exitCode=1}

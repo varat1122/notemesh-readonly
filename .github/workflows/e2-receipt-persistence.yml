@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   receipt-persistence:
-    if: github.repository == 'varat1122/notemesh-readonly' && github.ref == 'refs/heads/test/ios-e2-receipt-persistence-20261220' && github.run_attempt == 1 && github.event.before == 'f5e611745c84c9634781d52858f01d204132b4c5'
+    if: github.repository == 'varat1122/notemesh-readonly' && github.ref == 'refs/heads/test/ios-e2-receipt-persistence-20261220' && github.run_attempt == 1 && github.event.before == 'f7408de7bbb2a1489833dd0d0bbd4e93d7801116'
     runs-on: ubuntu-latest
     timeout-minutes: 18
     steps:
