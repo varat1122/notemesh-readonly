@@ -33,3 +33,10 @@ export const previewSchema = z.object({
 }).strict();
 export type PreviewInput = z.infer<typeof previewSchema>;
 export const applySchema = z.object({operationId, previewToken:z.string().regex(/^[a-f0-9]{64}$/), expectedHash:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+
+// A reconciliation witness, never a replacement request or an approval.
+export const pendingReplaceSchema = z.object({
+  operationId, path:previewSchema.shape.path,
+  expectedBeforeHash:applySchema.shape.expectedHash,
+  expectedAfterHash:applySchema.shape.expectedHash,
+}).strict();

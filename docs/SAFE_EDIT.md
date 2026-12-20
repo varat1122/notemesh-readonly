@@ -34,6 +34,7 @@ so local development and CI use the same authorization behavior as Docker.
 | `create_note` | New path in an existing folder; title/content/claim duplicate checks | Preview only |
 | `rollback_edit` | Original operation ID, same actor/path and unchanged after-hash | Preview only; never deletes created files |
 | `apply_edit` | operationId, original previewToken, expectedHash | Applies exactly the stored after-content |
+| `repreview_pending_replace` | Same client, exact operationId, path, expectedBeforeHash and expectedAfterHash | Journal token rotation only, clears approval |
 | `get_edit_status` | operationId belonging to the OAuth client | None |
 
 Every prepared change is applied only through `apply_edit`. The tool's destructive
@@ -49,7 +50,27 @@ flags, warnings, expiry, an opaque random token and an approval URL. Tokens are
 bound to an operation and OAuth client and expire in 30 minutes. Only token
 hashes are stored. A retry of a successfully written operation returns its old
 receipt; it cannot append twice. Reusing an ID with a different payload/actor
-fails. A lost preview token requires a new preview/operation ID.
+fails. Replaying the exact original request for an unchanged preview rotates its
+token and clears approval. Do not guess missing request fields or change the ID.
+
+### Recover an ordinary pending historical replacement
+
+When the client no longer has the full request, independently check the approved
+path and both hashes against the owned pending status. Request
+`repreview_pending_replace` with only the four fields above. This operation is
+non-idempotent. It accepts only existing preview rows without receipts in the
+three historical research folders, for unendorsed, not_reverified
+knowledge_note / historical_analysis / chatgpt_history notes. It revalidates
+the exact server-held request, evidence, diff and current attachment warnings.
+Any warning blocks rotation. Protected notes, private canonical requests,
+different operations and stale versions are outside this tool.
+
+The fresh token goes only to the authenticated client in the normal preview
+response. Do not log it. Review the new diff, path, hashes and warnings before
+obtaining separate host authorization for the existing `apply_edit` flow.
+If delivery is uncertain, recheck owned status. A rotation may have committed
+even when the response was lost. Never reuse an earlier token or automatically
+repeat the call. Stop for reconciliation on conflicting or interrupted state.
 
 ## Integrity and threat boundaries
 

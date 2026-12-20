@@ -11,7 +11,7 @@ import { reindexPath } from "../vault/indexer";
 import { recordLocalModification } from "../vault/modified";
 import { splitFrontmatter, extractStructure } from "../vault/markdown";
 import { audit } from "../audit";
-import { previewSchema, applySchema, operationId as idSchema, type PreviewInput } from "./schema";
+import { pendingReplaceSchema, previewSchema, applySchema, operationId as idSchema, type PreviewInput } from "./schema";
 
 export const sha256 = (s:string|Buffer) => crypto.createHash("sha256").update(s).digest("hex");
 const MAX_BYTES = 100_000;
@@ -62,14 +62,14 @@ function target(p:string) {
   if(!fs.statSync(path.dirname(abs)).isDirectory()) throw Error("Parent folder must already exist");
   return {abs,rel};
 }
-function read(abs:string):string|null {
+function read(abs:string, preserveBom=false):string|null {
   let fd:number;
   try{fd=openNoFollow(abs);}catch(e){if((e as NodeJS.ErrnoException).code==="ENOENT") return null;throw e;}
   try {
     const stat=fs.fstatSync(fd); if(!stat.isFile()||stat.nlink!==1||stat.size>MAX_BYTES) throw Error("Note must be a regular unlinked Markdown file of at most 100 KB");
     const bytes=fs.readFileSync(fd);
     if(bytes.length>MAX_BYTES||bytes.includes(0)) throw Error("Invalid note size or binary content");
-    return new TextDecoder("utf-8",{fatal:true}).decode(bytes);
+    return new TextDecoder("utf-8",{fatal:true,ignoreBOM:preserveBom}).decode(bytes);
   } finally {fs.closeSync(fd);}
 }
 function document(s:string) {
@@ -245,6 +245,22 @@ export type Producer = {intakeId:string;kind:"source_intake"|"canonical_review"}
 export function producerProof(producer:Producer,actor:string,id:string,path:string,afterHash:string) {
   return sha256(JSON.stringify(["canonical-writeback/v1",producer.intakeId,producer.kind,actor,id,path,afterHash]));
 }
+function validateChange(p:PreviewInput,before:string|null,actor:string) {
+  document(before??"");checkEvidence(p,before??"");
+  const after=calculate(p,before??"",actor);
+  if(isResearchPath(p.path)) assertResearchSelection(after);
+  const afterMetadata=document(after).data,beforeMetadata=document(before??"").data;
+  if(afterMetadata.verification==="verified_against_primary"&&beforeMetadata.verification!=="verified_against_primary") {
+    if(p.evidence?.verification!=="verified_against_primary" || ["archived_ai","chatgpt_analysis"].includes(String(afterMetadata.source_type))) throw Error("Primary verification cannot be asserted by note content without a primary evidence review");
+  }
+  warnings(before??"",after);
+  // Body operations cannot silently introduce metadata or rewrite provenance.
+  if(p.change.kind==="replace"||p.change.kind==="append") {
+    if(JSON.stringify(document(before??"").data)!==JSON.stringify(document(after).data)) throw Error("Body edit changed metadata");
+  }
+  if(after===before) throw Error("No change");
+  return after;
+}
 export function preview(input:unknown,actor:string,canonicalResumeRequired=false,producer?:Producer) {
   assertEnabled();
   // Replaying a journal payload under the same actor after removing its
@@ -286,19 +302,7 @@ export function preview(input:unknown,actor:string,canonicalResumeRequired=false
   }
   const size=store().prepare("SELECT count(*) AS n,coalesce(sum(length(CAST(before_text||after_text AS BLOB))),0) AS bytes FROM safe_edit_operations").get() as {n:number;bytes:number};
   if(size.n>=1000||size.bytes+200_000>20_000_000) throw Error("Safe Edit journal quota reached; administrator archival required");
-  document(before??"");checkEvidence(p,before??"");
-  const after=calculate(p,before??"",actor);
-  if(isResearchPath(p.path)) assertResearchSelection(after);
-  const afterMetadata=document(after).data,beforeMetadata=document(before??"").data;
-  if(afterMetadata.verification==="verified_against_primary"&&beforeMetadata.verification!=="verified_against_primary") {
-    if(p.evidence?.verification!=="verified_against_primary" || ["archived_ai","chatgpt_analysis"].includes(String(afterMetadata.source_type))) throw Error("Primary verification cannot be asserted by note content without a primary evidence review");
-  }
-  warnings(before??"",after);
-  // Body operations cannot silently introduce metadata or rewrite provenance.
-  if(p.change.kind==="replace"||p.change.kind==="append") {
-    if(JSON.stringify(document(before??"").data)!==JSON.stringify(document(after).data)) throw Error("Body edit changed metadata");
-  }
-  if(after===before) throw Error("No change");
+  const after=validateChange(p,before,actor);
   if(p.change.kind==="create") {
     const match=store().prepare("SELECT path FROM notes WHERE lower(title)=lower(?) LIMIT 1").get(path.basename(p.path,".md"));
     if(match) throw Error("An existing note has the same title; inspect before creating");
@@ -311,6 +315,73 @@ export function preview(input:unknown,actor:string,canonicalResumeRequired=false
   log(p.operationId,actor,"preview",{path:p.path,beforeHash:sha256(before??""),afterHash:sha256(after),reason:p.reason});
   return {...publicPreview(row(p.operationId)),previewToken:token};
 }
+// Only ordinary historical body replacements can use this path. A normal
+// preview retry requires the full original envelope and has different rules.
+export function repreviewPendingReplace(input:unknown,actor:string,assertCurrent:()=>void) {
+  assertEnabled();
+  const args=pendingReplaceSchema.parse(input);
+  const refuse=():never=>{throw Error("Pending replacement requires reconciliation");};
+  if(!/^oauth:.+/.test(actor)) refuse();
+  assertCurrent();
+  const lock=path.join(env.dataDir,"safe-edit.lock");
+  fs.mkdirSync(lock,{mode:0o700});
+  try {
+    const d=store();
+    return d.transaction(()=>{
+      const r=owned(args.operationId,actor);
+      if(r.id!==args.operationId || r.status!=="preview" || r.receipt!==null ||
+         r.before_hash!==args.expectedBeforeHash || r.after_hash!==args.expectedAfterHash ||
+         typeof r.before_text!=="string" || typeof r.after_text!=="string" ||
+         sha256(r.before_text)!==r.before_hash || sha256(r.after_text)!==r.after_hash ||
+         typeof r.token_hash!=="string" || !/^[a-f0-9]{64}$/.test(r.token_hash) || !Number.isSafeInteger(r.expires) || r.expires<=0 ||
+         (r.approval!==null && !/^admin:.+/.test(r.approval))) refuse();
+
+      // Same strict schema and serialization as preview(). No dropped fields,
+      // implicit defaults, canonical markers, duplicate keys or client overrides.
+      const p=previewSchema.parse(JSON.parse(r.payload));
+      if(JSON.stringify(p)!==r.payload || p.change.kind!=="replace" ||
+         p.operationId!==r.id || p.path!==args.path || r.id.startsWith("ICW-")) refuse();
+      // The initial preview audit can contradict a well-formed but inconsistent
+      // reason or path. It never substitutes for the private request or evidence.
+      const events=d.prepare("SELECT actor,detail FROM safe_edit_events WHERE operation_id=? AND event='preview' LIMIT 2")
+        .all(r.id) as {actor:string;detail:string}[];
+      if(events.length>1) refuse();
+      if(events.length) {
+        const pin=JSON.parse(events[0].detail);
+        if(events[0].actor!==actor || pin.path!==p.path || pin.reason!==p.reason ||
+           pin.beforeHash!==r.before_hash || pin.afterHash!==r.after_hash) refuse();
+      }
+      const t=target(p.path);
+      if(t.rel!==p.path || !/^10_Knowledge\/(Company Research|Industry and Concepts|Macro and Markets)\/[^/]+\.md$/.test(t.rel) ||
+         /investment review - |current thesis|evidence register|company evolution|decision ledger|portfolio|trade records/i.test(path.basename(t.rel)) ||
+         d.prepare("SELECT 1 FROM safe_edit_operations WHERE status='writing' AND json_extract(payload,'$.path')=?").get(t.rel)) refuse();
+      // Compare exact UTF-8 bytes, including any newly introduced BOM.
+      if(read(t.abs,true)!==r.before_text) refuse();
+      const fm=document(r.before_text).data;
+      if(fm.type!=="knowledge_note" || fm.status!=="historical_analysis" ||
+         fm.source_type!=="chatgpt_history" || fm.verification!=="not_reverified" ||
+         ["protected","restricted","rights_hold","intake_id","bound_intake_id","canonicalProducer","canonicalResumeRequired"].some(k=>Object.hasOwn(fm,k)) ||
+         requiresApproval(r)) refuse();
+      assertResearchSelection([p,r.before_text]);
+      if(validateChange(p,r.before_text,actor)!==r.after_text) refuse();
+      assertHeadroom(Buffer.byteLength(r.after_text)+Buffer.byteLength(r.before_text)*3+32_000);
+
+      const expires=Date.now()+TTL;
+      const reviewed=publicPreview({...r,expires,approval:null});
+      if(reviewed.warnings.length || read(t.abs,true)!==r.before_text) refuse();
+      assertCurrent();
+      const token=crypto.randomBytes(32).toString("hex");
+      const result=d.prepare(`UPDATE safe_edit_operations SET token_hash=?,expires=?,approval=NULL
+        WHERE id=? AND actor=? AND status='preview' AND receipt IS NULL
+          AND before_hash=? AND after_hash=? AND payload=? AND token_hash=?`)
+        .run(sha256(token),expires,r.id,actor,r.before_hash,r.after_hash,r.payload,r.token_hash);
+      if(result.changes!==1) refuse();
+      log(r.id,actor,"preview_token_rotated",{path:t.rel,source:"pending_replace"});
+      return {...reviewed,previewToken:token,retry:"token_rotated_previous_token_invalid"};
+    }).immediate();
+  } finally {fs.rmdirSync(lock);}
+}
+
 export function adminPreview(id:string) { assertEnabled();return publicPreview(row(id)); }
 export function approve(id:string,adminId:string,afterHash:string) {
   assertEnabled();const r=row(id);
@@ -419,6 +490,11 @@ export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void
   const lock=path.join(env.dataDir,"safe-edit.lock");
   fs.mkdirSync(lock,{mode:0o700});
   try {
+    // A rotation can finish between the initial token check and lock acquisition.
+    // Do not consume a superseded token or a cleared approval from that snapshot.
+    const locked=owned(r.id,actor);
+    if(locked.token_hash!==r.token_hash || locked.status!==r.status || locked.approval!==r.approval ||
+       locked.expires!==r.expires || Date.now()>locked.expires) throw Error("Preview changed or expired before write");
     const {abs}=target(p.path),current=read(abs);
     if((p.change.kind==="create"?current!==null:current===null)||sha256(current??"")!==r.before_hash) throw Error("Version conflict: re-preview; another writer changed this note");
     revalidateBeforeWrite?.();
