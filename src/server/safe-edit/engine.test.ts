@@ -236,3 +236,103 @@ it("P0 synthetic end-to-end: historical retrieval → raw capture → linked rev
   expect(engine.status(original.preview.operationId,actor).status).toBe("written");
   expect(engine.status(reviewResult.preview.operationId,actor).status).toBe("written");
 });
+
+it("resolves a qualified indexed attachment after re-preview with the same actor and operation",async()=>{
+  const {reindexPath}=await import("../vault/indexer");
+  const asset="07_Sources/ChatGPT/Attachments/file_synthetic.jpg";
+  const file=path.join(vault,asset);
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  fs.writeFileSync(file,Buffer.from([1,2,3]));
+  fs.writeFileSync(path.join(vault,"Fixture.md"),original+"![["+asset+"|diagram]]\n");
+  const request=input(),first=engine.preview(request,actor);
+  expect(first.warnings).toEqual(["Unresolved wikilink: "+asset]);
+  reindexPath(asset);
+  const again=engine.preview(request,actor);
+  expect(again.warnings).toEqual([]);
+  expect(again.previewToken).not.toBe(first.previewToken);
+  expect(again.diff).toEqual(first.diff);
+  expect(again.beforeHash).toBe(first.beforeHash);
+  expect(again.afterHash).toBe(first.afterHash);
+  expect(()=>apply(first)).toThrow(/token/);
+  expect(engine.status(first.operationId,actor).receipt).toBe(null);
+  fs.appendFileSync(file,"changed");
+  expect(engine.preview(request,actor).warnings).toEqual(first.warnings);
+  fs.unlinkSync(file);
+  expect(engine.preview(request,actor).warnings).toEqual(first.warnings);
+});
+
+it("never guesses an attachment basename, wrong parent, case or extension",async()=>{
+  const {reindexPath}=await import("../vault/indexer");
+  for(const rel of ["One/file_1.jpg","Two/file_1.jpg","One/Ä.png","One/ä.png"]){
+    const file=path.join(vault,rel);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,"synthetic");
+    reindexPath(rel);
+  }
+  const bad=["file_1.jpg","Neither/file_1.jpg","one/file_1.jpg","One/file_1.png",
+    "One/file%1.jpg","One/file_1","One/Ä.png","One/ä.png"];
+  const newText=["![[One/file_1.jpg#section|alias]]","[[Two/file_1.jpg^block]]",
+    ...bad.map(t=>"![["+t+"]]")].join("\n");
+  expect(engine.preview(input({change:{kind:"replace",oldText:"Existing statement.",newText}}),actor)
+    .warnings).toEqual(bad.map(t=>"Unresolved wikilink: "+t));
+});
+
+it("refuses stale, hidden, traversing and symlinked attachment rows",async()=>{
+  const {reindexPath}=await import("../vault/indexer");
+  const rel="Media/guard.png",file=path.join(vault,rel);
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  fs.writeFileSync(file,"synthetic");
+  reindexPath(rel);
+  fs.symlinkSync(path.dirname(file),path.join(vault,"Alias"));
+  fs.symlinkSync(file,path.join(vault,"Media/symlink.png"));
+  const bad=["Alias/guard.png","Media/symlink.png","Media/../Media/guard.png",".hidden/guard.png"];
+  const row=fs.statSync(file);
+  for(const t of bad) dbModule.db().prepare("INSERT INTO attachments(path,size,mtime) VALUES(?,?,?)")
+    .run(t,row.size,Math.round(row.mtimeMs));
+  const newText=bad.map(t=>"![["+t+"]]").join("\n");
+  expect(engine.preview(input({change:{kind:"replace",oldText:"Existing statement.",newText}}),actor)
+    .warnings).toEqual(bad.map(t=>"Unresolved wikilink: "+t));
+});
+
+it("retains Markdown resolution, removed link warnings and malformed-table refusal",async()=>{
+  const {reindexPath}=await import("../vault/indexer");
+  fs.mkdirSync(path.join(vault,"Docs"),{recursive:true});
+  fs.writeFileSync(path.join(vault,"Docs/Plan.v2.md"),"# Plan\n");
+  reindexPath("Docs/Plan.v2.md");
+  const archived="07_Sources/ChatGPT/Attachments/Markdown/Plan.v2";
+  fs.mkdirSync(path.dirname(path.join(vault,archived)),{recursive:true});
+  fs.writeFileSync(path.join(vault,archived+".md"),"# Plan");
+  reindexPath(archived+".md");
+  const oldText="[[Retired]]";
+  fs.writeFileSync(path.join(vault,"Fixture.md"),original+oldText);
+  const change={kind:"replace",oldText,newText:"[[Docs/Plan.v2]] [[Docs/Plan.v2.md]] [["+archived+"]] [[Missing]]"};
+  expect(engine.preview(input({change}),actor).warnings)
+    .toEqual(["Unresolved wikilink: Missing","Removed wikilink: Retired"]);
+  expect(()=>engine.preview(input({change:{...change,newText:"| broken"}}),actor)).toThrow(/Malformed Markdown table/);
+});
+
+it("an exact attachment leaves the existing receipt, backup and guarded rollback intact",async()=>{
+  const {reindexPath}=await import("../vault/indexer");
+  const asset="Media/receipt.png",file=path.join(vault,asset);
+  fs.mkdirSync(path.dirname(file),{recursive:true});
+  fs.writeFileSync(file,"synthetic");
+  reindexPath(asset);
+  const before=original+"![["+asset+"]]\n";
+  fs.writeFileSync(path.join(vault,"Fixture.md"),before);
+  const request=input(),p=engine.preview(request,actor);
+  expect(p.warnings).toEqual([]);
+  const saved=apply(p);
+  expect(saved.receipt).toMatchObject({operationId:p.operationId,path:"Fixture.md",write:"written",
+    beforeHash:p.beforeHash,afterHash:p.afterHash,readback:"verified",reindex:"verified",
+    backup:"safe-edit-backups/"+p.operationId+".md",sync:"unverified"});
+  expect(engine.status(p.operationId,actor)).toEqual(saved);
+  expect(engine.preview(request,actor).previewToken).toBe(null);
+  expect(fs.readFileSync(path.join(root,"safe-edit-backups",p.operationId+".md"),"utf8")).toBe(before);
+  const reverse=engine.preview(input({change:{kind:"rollback",operationId:p.operationId}}),actor);
+  expect(reverse.warnings).toEqual([]);
+  expect(reverse.beforeHash).toBe(p.afterHash);
+  expect(reverse.afterHash).toBe(p.beforeHash);
+  apply(reverse);
+  expect(fs.readFileSync(path.join(vault,"Fixture.md"),"utf8")).toBe(before);
+  expect(fs.readFileSync(file,"utf8")).toBe("synthetic");
+});

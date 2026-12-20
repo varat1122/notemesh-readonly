@@ -170,11 +170,50 @@ function diff(before:string,after:string) {
   return {startLine:start+1,removed:a.slice(start,a.length-end),added:b.slice(start,b.length-end),
     beforeEndsWithNewline:before.endsWith("\n"),afterEndsWithNewline:after.endsWith("\n")};
 }
+type AttachmentRow = { path:string; size:number; mtime:number };
+
+// Indexer resolution folds case and can pick the first basename. A Safe Edit
+// preview needs an exact qualified target, with no competing folded spelling.
+function attachmentPaths(links:string[]) {
+  const requested=new Set(links.map(t=>t.normalize("NFC").toLowerCase()));
+  const entries=new Map<string,AttachmentRow|null>();
+  const rows=store().prepare("SELECT path,size,mtime FROM attachments").iterate() as Iterable<AttachmentRow>;
+  for(const row of rows) {
+    const key=row.path.normalize("NFC").toLowerCase();
+    if(requested.has(key)) entries.set(key,entries.has(key)?null:row);
+  }
+  return entries;
+}
+function currentAttachment(target:string,row:AttachmentRow|null|undefined) {
+  if(!row || row.path!==target || target.includes("\\") ||
+    target.split("/").some(part=>!part || part.startsWith("."))) return false;
+  try {
+    const abs=resolveNotePath(target,{allowMissingExt:true});
+    if(toVaultRelative(abs)!==target) return false;
+    const stat=fs.lstatSync(abs);
+    return stat.isFile() && stat.nlink===1 && stat.size===row.size && Math.round(stat.mtimeMs)===row.mtime;
+  } catch {
+    return false; // Stale index, inaccessible path or rejected by the vault guard.
+  }
+}
 function warnings(before:string,after:string) {
   const a=extractStructure(document(before).body),b=extractStructure(document(after).body);
   const warnings:string[]=[];
+  let attachments:ReturnType<typeof attachmentPaths>|undefined;
   for(const link of b.links) {
     const target=link.split("#")[0]; if(!target) continue;
+    const ext=path.posix.extname(target).toLowerCase();
+    if(target.includes("/") && ext && ext!==".md") {
+      attachments??=attachmentPaths(b.links);
+      const key=target.normalize("NFC").toLowerCase(),row=attachments.get(key);
+      // A missing archive object must not fall through to a lookalike .md
+      // or a SQL LIKE wildcard. Preserve ordinary dotted note titles elsewhere.
+      const archiveMedia=key.startsWith("07_sources/chatgpt/attachments/") && /^\.(?:jpe?g|png|webp|pdf)$/.test(ext);
+      if(row!==undefined || archiveMedia) {
+        if(!currentAttachment(target,row)) warnings.push(`Unresolved wikilink: ${target}`);
+        continue;
+      }
+    }
     const exists=store().prepare("SELECT 1 FROM notes WHERE path=? OR path LIKE ? LIMIT 1").get(target.endsWith(".md")?target:`${target}.md`,`%/${target}.md`);
     if(!exists) warnings.push(`Unresolved wikilink: ${target}`);
   }
