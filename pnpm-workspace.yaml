@@ -23,7 +23,7 @@ overrides:
   proxy-addr: ^2.0.8 # IPv4-mapped IPv6 trust-subnet spoofing
   follow-redirects: ^1.16.1 # GHSA-q3jh-wrc6-jgq8 and GHSA-8r9p-f939-6h3c
   body-parser: ^2.4.0 # GHSA-27r3-jxmh-p828
-  vite: ^6.4.4 # GHSA-587h-7wmj-h5pm; preserve the framework Vite major
+  vite: 6.4.6 # GHSA-587h-7wmj-h5pm, GHSA-p4f5-76q4-ffq7; exact patched Vite 6
   zod: ^4.6.6 # GHSA-mrhx-c7xc-m3w5; compatibility verified by regression suite
   node-forge: 1.4.3 # 2026 high advisories plus Ed25519/TLS/ReDoS fixes after 1.4.2 (PR #180); Vinxi/listhen transitive TLS helper
 
