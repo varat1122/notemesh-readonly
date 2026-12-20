@@ -1,0 +1,34 @@
+name: E2 receipt persistence qualification (synthetic only)
+# One branch-local push after the exact qualified parent. Never main, PR, tag,
+# schedule, release or manual rerun. The product checkout is separately pinned.
+'on':
+  push:
+    branches: [test/ios-e2-receipt-persistence-20261220]
+    paths:
+      - '.github/workflows/e2-receipt-persistence.yml'
+      - 'qualification/e2-receipt-persistence/**'
+permissions:
+  contents: read
+concurrency:
+  group: ios-e2-main576-one-shot
+  cancel-in-progress: false
+jobs:
+  receipt-persistence:
+    if: github.repository == 'varat1122/notemesh-readonly' && github.ref == 'refs/heads/test/ios-e2-receipt-persistence-20261220' && github.run_attempt == 1 && github.event.before == 'f5e611745c84c9634781d52858f01d204132b4c5'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Checkout qualification adapter only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: qualification-checkout
+          persist-credentials: false
+      - name: Checkout exact accepted product
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f5e611745c84c9634781d52858f01d204132b4c5
+          path: product
+          persist-credentials: false
+      - name: One synthetic receipt and same-volume restart
+        shell: bash
+        run: bash qualification-checkout/qualification/e2-receipt-persistence/run.sh
