@@ -29,7 +29,9 @@ export function parseLatestQuote(body: unknown, symbol: string, currency: string
   const parsed = chartSchema.safeParse(body);
   if (!parsed.success) throw new PriceError("invalid_provider_response");
   const { meta, timestamp = [], indicators } = parsed.data.chart.result[0];
-  if (meta.symbol.toUpperCase() !== symbol || meta.currency !== currency) throw new PriceError("provider_instrument_mismatch");
+  // The provider answers USDTHB=X with either that name or its short alias THB=X, varying between requests.
+  const names = [symbol, ...(/^USD[A-Z]{3}=X$/.test(symbol) ? [symbol.slice(3)] : [])];
+  if (!names.includes(meta.symbol.toUpperCase()) || meta.currency !== currency) throw new PriceError("provider_instrument_mismatch");
   const closes = indicators.quote[0].close ?? [];
   let price = meta.regularMarketPrice, at = meta.regularMarketTime, session: LatestQuote["session"] = "regular";
   const { start, end } = meta.currentTradingPeriod.regular;
