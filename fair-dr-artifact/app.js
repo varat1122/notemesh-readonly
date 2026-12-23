@@ -43,7 +43,8 @@ function drawRows() {
       cell("Premium", f?.premiumPct != null ? make("b", { className: tone(pct), textContent: signed(pct) }) : make("span", { className: "soft", textContent: signed(pct) }),
         f?.gapFromLastDrPct != null && make("small", { textContent: "ห่างจาก Fair" }) || null),
       cell("Fair จากราคาปิด", make("span", { textContent: fair?.reference.fairThb ?? "–" })),
-      cell("สถานะ", make("span", { textContent: !legs ? "ยังไม่ได้ดึงราคา" : f.reasons.map(r => REASONS[r]).join(", ") || "เทียบได้" })));
+      cell("สถานะ", make("span", { textContent: !legs ? "ยังไม่ได้ดึงราคา" : f.reasons.map(r => REASONS[r]).join(", ")
+        || (legs.underlying.close ? `นอกเวลาตลาดหุ้นแม่ เทียบกับราคาเมื่อ ${clock(legs.underlying.quoteAt)}` : "เทียบได้") })));
     row.setAttribute("aria-selected", symbol === picked);
     return row;
   }));
