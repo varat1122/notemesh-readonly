@@ -2,7 +2,6 @@ import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "./server";
@@ -12,6 +11,10 @@ import { chartFixture, TEST_NOW } from "../market-prices/fixtures";
 import { packPriceCatalogue } from "../market-prices/drive-catalogue";
 import { packDriveArchive } from "../market-prices/drive-archive";
 import { drivePriceCache } from "../market-prices/drive-backend";
+import { sealDrRegistry } from "../market-prices/dr-registry-seal";
+
+const sealed = vi.hoisted(() => ({ SEALED_DR_REGISTRY: "" }));
+vi.mock("../market-prices/dr-registry.data.ts", () => sealed);
 
 let root: string;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "price-mcp-")); vi.stubEnv("DATA_DIR", root); });
@@ -98,12 +101,14 @@ it("reads only a requested Drive partition on a cold MCP cache without quote req
     expect(network).not.toHaveBeenCalled(); expect(fs.readdirSync(root)).toEqual([]);
   } finally { await c.close(); network.mockRestore(); drivePriceCache().close(); }
 });
-it("adds the Fair DR tools only when a DR registry is configured", async () => {
+it("adds the Fair DR tools only when the DR registry has a key", async () => {
   vi.stubEnv("MARKET_PRICES_ENABLED", "1");
   const names = async () => { const c = await connect(); try { return (await c.client.listTools()).tools.map(t => t.name); } finally { await c.close(); } };
   expect(await names()).not.toContain("get_fair_dr");
-  vi.stubEnv("FAIR_DR_REGISTRY", gzipSync(JSON.stringify({ source: "synthetic", observedAt: "2026-10-01T00:00:00Z",
-    drs: [["ABC80", "ISSUER", "NASDAQ:ABC", "ABC Corp", "ABC", "USD", "100", "1"]] })).toString("base64"));
+  const key = "1".repeat(64);
+  sealed.SEALED_DR_REGISTRY = sealDrRegistry(JSON.stringify({ source: "synthetic", observedAt: "2026-10-01T00:00:00Z",
+    drs: [["ABC80", "ISSUER", "NASDAQ:ABC", "ABC Corp", "ABC", "USD", "100", "1"]] }), key);
+  vi.stubEnv("FAIR_DR_REGISTRY_KEY", key);
   expect(await names()).toEqual(expect.arrayContaining(["search_dr", "get_fair_dr"]));
   const c = await connect();
   try {

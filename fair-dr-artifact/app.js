@@ -125,9 +125,14 @@ $("refresh").onclick = async () => {
     const { payload } = await mcp.callTool("NoteMesh", "get_fair_dr", { symbols: list }, { cache: false });
     const data = typeof payload === "string" ? JSON.parse(payload) : payload;
     show(data, true);
-    const failed = data.results.filter(r => r.error || Object.keys(r.errors).length).map(r => r.symbol);
-    if (failed.length) say(`ราคาไม่ครบ: ${failed.join(", ")}`);
-  } catch (error) { say(`${ERRORS[error?.code] ?? "เครื่องมือราคาบน NoteMesh ยังไม่เปิดใช้"} ระหว่างนี้แก้ราคาเองในช่องคำนวณได้`); }
+    const failed = data.results.filter(r => r.error || Object.keys(r.errors).length);
+    const codes = new Set(failed.flatMap(r => r.error ? [r.error] : Object.values(r.errors)));
+    if (failed.length) say(`ราคาไม่ครบ: ${failed.map(r => r.symbol).join(", ")} (${[...codes].join(", ")})${codes.has("provider_cooling_down") ? " Yahoo จำกัดการดึงราคา ลองใหม่หลัง 1 ชั่วโมง" : ""}`);
+  } catch (error) {
+    // For tool_error the message is the server's own code, such as invalid_dr_registry.
+    const code = [error?.code, error?.message].filter(Boolean).join(": ").slice(0, 200) || String(error);
+    say(`${ERRORS[error?.code] ?? "เรียกเครื่องมือราคาบน NoteMesh ไม่ได้"} (${code}) ระหว่างนี้แก้ราคาเองในช่องคำนวณได้`);
+  }
   button.disabled = false; button.textContent = "ดึงราคาล่าสุด"; draw();
 };
 

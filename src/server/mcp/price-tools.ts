@@ -36,7 +36,7 @@ export function registerPriceTools(server: McpServer): void {
     description: "Compare cached stock and same-market benchmark returns over 1–60 observed benchmark sessions. Requires a caller-verified first affected session and publication timing. Unknown timing refuses calculation. Reports missing/quarantined data, sample hash and ETF proxy identity. Association only; not causal attribution, CAR, a point-in-time backtest or a trade execution estimate. Read the source/thesis in Obsidian first; this tool never writes notes or fetches live/provider data; Drive mode may read the requested stored partitions.",
     inputSchema: eventAnalysisSchema.shape,
   }, args => reply(() => readCachedPrices(store => analyzePriceEvent(store, args), [{ market: args.market, symbol: args.symbol }, args.benchmark ?? BENCHMARKS[args.market]])));
-  if (!process.env.FAIR_DR_REGISTRY) return;
+  if (!process.env.FAIR_DR_REGISTRY_KEY) return;
   server.registerTool("search_dr", {
     title: "Find a Thai DR", annotations,
     description: "Find Thai depositary receipts by DR symbol, issuer, underlying code or name. Returns the exact underlying listing and the conversion ratio (drUnits DRs represent underlyingUnits shares) as last read, with that date. No quote requests or writes.",
