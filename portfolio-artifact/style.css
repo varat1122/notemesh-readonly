@@ -44,3 +44,4 @@ input,select,textarea{width:100%;min-height:44px;padding:8px 10px;font-size:16px
 ul,ol{margin:0;padding-left:22px;display:grid;gap:8px}.checks{list-style:none;padding:0;gap:0}.checks li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
 #tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);padding:6px 10px;font-size:14px;border-radius:4px;max-width:240px}
 footer{padding-block:20px 40px;border-top:1px solid var(--line);color:var(--soft);font-size:14px}
+#pick:not(:empty){padding-top:12px}#pick label{flex:0 1 320px}#pick button{align-self:end}

@@ -85,7 +85,10 @@ projection.
 
 ## Portfolio Artifact
 
-`portfolio-artifact/` holds the source of the owner's page in Claude. It runs on
-synthetic data with this same engine: after changing `engine.ts`, run
-`node portfolio-artifact/build.mjs` and republish. Its real-portfolio view stays
-empty until the page can call this endpoint through a connector.
+`portfolio-artifact/` holds the source of the owner's page in Claude. It has two
+sources, switched by hand: synthetic data calculated in the page with this same
+engine, and the server ledger, read and written through the viewer's own
+`IOS Portfolio` connector (`/api/portfolio`). The page stores nothing it reads
+from the server, records only after a preview and a confirmation, and settles a
+lost reply with `portfolio_operation`. After changing `engine.ts`, run
+`node portfolio-artifact/build.mjs` and republish.
