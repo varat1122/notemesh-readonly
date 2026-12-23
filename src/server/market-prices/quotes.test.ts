@@ -53,6 +53,9 @@ it("takes an after-hours trade as latest and keeps the regular close with its ow
 it("refuses another listing or currency", () => {
   expect(() => parseLatestQuote(responses.ABC, "ABD", "USD", NOW)).toThrow("provider_instrument_mismatch");
   expect(() => parseLatestQuote(responses.ABC, "ABC", "THB", NOW)).toThrow("provider_instrument_mismatch");
+  const alias = chart("THB=X", "THB", 33, "2026-10-16T02:59Z", TODAY, [], "CURRENCY");
+  expect(parseLatestQuote(alias, "USDTHB=X", "THB", NOW)).toMatchObject({ symbol: "USDTHB=X", price: "33" });
+  expect(() => parseLatestQuote(alias, "USDHKD=X", "THB", NOW)).toThrow("provider_instrument_mismatch");
 });
 it("calculates USD and cross-currency DRs, requesting each quote once", async () => {
   const { results } = await fairDrQuotes(["abc80", "ABC01", "HONG80", "NOPE80"], NOW);
