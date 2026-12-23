@@ -9,6 +9,10 @@ const REASONS = {
 const ERRORS = { needs_reauth: "ต้องเชื่อมต่อ NoteMesh ใหม่ใน Settings ของ Claude", server_not_connected: "บัญชีนี้ยังไม่ได้เชื่อม NoteMesh",
   tool_error: "NoteMesh ดึงราคาไม่สำเร็จ", blocked_by_policy: "ไม่ได้รับอนุญาตให้เรียก NoteMesh" };
 
+// Minutes, from https://help.yahoo.com/kb/SLN2310.html (read 2026-12-23). US listings are left out: the page does not state NYSE.
+const DELAY = { BK: 15, HK: 15, VN: 15, PA: 15, AS: 15, DE: 15, T: 20, SI: 20, TW: 20, TWO: 20, MI: 20, SS: 30, SZ: 30 };
+const delay = providerSymbol => { const m = DELAY[providerSymbol.split(".")[1]]; return m ? ` · ตลาดเปิดอยู่จะช้าราว ${m} นาที` : ""; };
+
 let registry, terms, list = START, picked = START[0], results = new Map(), prefs = null, edits = {};
 
 const ago = iso => {
@@ -75,9 +79,9 @@ function drawDetail() {
   const close = legs?.underlying?.close;
   box.replaceChildren(make("div", {}, make("h2", { textContent: picked }), make("p", { className: "soft", textContent: `${dr.underlyingName} · ${dr.underlying}` })), sum,
     make("form", { onsubmit: e => e.preventDefault() },
-      field("dr", "ราคา DR (บาท)", legs?.dr && `ซื้อขายล่าสุด ${clock(legs.dr.quoteAt)}`),
-      field("underlying", `ราคาหุ้นแม่ (${dr.currency})`, legs?.underlying && `${session} ${clock(legs.underlying.quoteAt)}${close && close.price !== legs.underlying.price ? ` · ปิดปกติ ${close.price}` : ""}`),
-      field("fx", `บาทต่อ 1 ${dr.currency}`, legs?.usdThb && `${dr.currency === "USD" ? "USDTHB" : `USDTHB ÷ USD${dr.currency}`} ${clock(legs.usdThb.quoteAt)}`),
+      field("dr", "ราคา DR (บาท)", legs?.dr && `ซื้อขายล่าสุด ${clock(legs.dr.quoteAt)} (${ago(legs.dr.quoteAt)})${delay(".BK")} ใส่ราคาจากแอปโบรกเกอร์แทนได้`),
+      field("underlying", `ราคาหุ้นแม่ (${dr.currency})`, legs?.underlying && `${session} ${clock(legs.underlying.quoteAt)} (${ago(legs.underlying.quoteAt)})${delay(dr.providerSymbol)}${close && close.price !== legs.underlying.price ? ` · ปิดปกติ ${close.price}` : ""}`),
+      field("fx", `บาทต่อ 1 ${dr.currency}`, legs?.usdThb && `${dr.currency === "USD" ? "USDTHB" : `USDTHB ÷ USD${dr.currency}`} ${clock(legs.usdThb.quoteAt)} (${ago(legs.usdThb.quoteAt)})`),
       field("drUnits", "จำนวน DR"), field("underlyingUnits", "ต่อหุ้นแม่")),
     make("div", { className: "act" }, reset, make("button", { textContent: "ลบออกจากรายการ", onclick: () => save(list.filter(s => s !== picked)) }),
       make("a", { href: `https://www.settrade.com/th/equities/dr/quote/${encodeURIComponent(picked)}/overview`, target: "_blank", rel: "noopener", textContent: "ตรวจ Ratio ที่ SETTRADE", className: "small" })));
@@ -130,8 +134,8 @@ $("refresh").onclick = async () => {
 const load = async name => { const r = await fetch(name); if (!r.ok) throw new Error(name); return r.json(); };
 try {
   registry = await load("registry.json");
-  terms = new Map(registry.drs.map(([symbol, issuer, underlying, underlyingName, , currency, drUnits, underlyingUnits]) =>
-    [symbol, { symbol, issuer, underlying, underlyingName, currency, drUnits, underlyingUnits }]));
+  terms = new Map(registry.drs.map(([symbol, issuer, underlying, underlyingName, providerSymbol, currency, drUnits, underlyingUnits]) =>
+    [symbol, { symbol, issuer, underlying, underlyingName, providerSymbol, currency, drUnits, underlyingUnits }]));
   // Keep what was typed when a new version reloads the page.
   window.claude?.hot?.snapshot?.(() => ({ picked, edits }));
   await window.claude?.hot?.ready?.(d => { if (terms.has(d?.picked)) ({ picked, edits } = d); });
