@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="th"><head><meta charset="utf-8">
+<title>Fair DR</title>
+<meta name="claude:search" content="Thai depositary receipt (DR) fair value tool in Thai. Search a DR, see its THB price against the underlying share, FX and conversion ratio, keep a watchlist, refresh delayed quotes through a connector, or type your own prices. Pink newspaper-style finance table with a calculator, also a DR premium and discount monitor.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;600;800&family=Noto+Sans+Thai:wght@400;600;800&display=swap">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header class="band top"><h1>Fair DR</h1><span id="fresh" class="soft small" role="status">กำลังโหลด…</span><button id="refresh" class="main">ดึงราคาล่าสุด</button></header>
+<p class="band notice" id="notice" hidden></p>
+<main class="band">
+  <section>
+    <div class="find"><label for="q">เพิ่ม DR ในรายการ</label><input id="q" type="search" autocomplete="off" placeholder="เช่น NVDA80, Toyota, 700"><div id="hits"></div></div>
+    <table class="stack"><thead><tr><th>DR</th><th>ราคา DR</th><th>Fair ล่าสุด</th><th>Premium</th><th>Fair จากราคาปิด</th><th>สถานะ</th></tr></thead><tbody id="rows"></tbody></table>
+  </section>
+  <section id="detail" aria-live="polite"></section>
+</main>
+<footer class="band">
+  <p><b>Fair ล่าสุด</b> = ราคาหุ้นแม่ล่าสุด (รวมก่อนและหลังตลาด) × บาทต่อสกุลเงินหุ้นแม่ × จำนวนหุ้นแม่ ÷ จำนวน DR แต่ละขามีเวลาต่างกัน <b>Fair จากราคาปิด</b> ใช้ราคาปิดปกติล่าสุดของหุ้นแม่</p>
+  <p><b>Premium</b> แสดงเมื่อ DR ซื้อขายพร้อมหรือหลังราคาหุ้นแม่เท่านั้น ถ้า DR ซื้อขายก่อนหน้านั้น จะแสดงเป็น “ห่างจาก Fair” แทน</p>
+  <p>ราคาจาก Yahoo เป็นราคาล่าช้าและไม่เป็นทางการ จึงยังไม่มี Premium แบบ real-time ที่รับรองได้ ไม่รวมค่าธรรมเนียม ภาษี หรือปันผล และไม่ใช่ราคาที่ใช้ส่งคำสั่งซื้อขาย มูลค่าพอร์ตต้องใช้ราคา DR จริง ไม่ใช่ Fair</p>
+  <p id="ratio"></p>
+</footer>
+<script type="module" src="app.js"></script>
+</body></html>

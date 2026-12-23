@@ -2,6 +2,7 @@ import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "./server";
@@ -96,4 +97,17 @@ it("reads only a requested Drive partition on a cold MCP cache without quote req
     await c.client.callTool({ name: "read_price_bars", arguments: { market: "US", symbol: "NVDA" } });
     expect(network).not.toHaveBeenCalled(); expect(fs.readdirSync(root)).toEqual([]);
   } finally { await c.close(); network.mockRestore(); drivePriceCache().close(); }
+});
+it("adds the Fair DR tools only when a DR registry is configured", async () => {
+  vi.stubEnv("MARKET_PRICES_ENABLED", "1");
+  const names = async () => { const c = await connect(); try { return (await c.client.listTools()).tools.map(t => t.name); } finally { await c.close(); } };
+  expect(await names()).not.toContain("get_fair_dr");
+  vi.stubEnv("FAIR_DR_REGISTRY", gzipSync(JSON.stringify({ source: "synthetic", observedAt: "2026-10-01T00:00:00Z",
+    drs: [["ABC80", "ISSUER", "NASDAQ:ABC", "ABC Corp", "ABC", "USD", "100", "1"]] })).toString("base64"));
+  expect(await names()).toEqual(expect.arrayContaining(["search_dr", "get_fair_dr"]));
+  const c = await connect();
+  try {
+    const result = await c.client.callTool({ name: "search_dr", arguments: { query: "abc" } });
+    expect(JSON.parse((result.content as { text: string }[])[0].text)).toMatchObject({ total: 1, ratioObservedAt: "2026-10-01T00:00:00Z", drs: [{ symbol: "ABC80", drUnits: "100" }] });
+  } finally { await c.close(); }
 });
