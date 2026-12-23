@@ -40,6 +40,14 @@ describe("currency pairs", () => {
     expect(chart(usdthb, 25)).toThrow("too_many_invalid_provider_bars");
     expect(chart({ market: "US", symbol: "NVDA" }, 11)).toThrow("too_many_invalid_provider_bars");
   });
+  it("accepts the provider's short name for a USD pair, and only for that pair", () => {
+    const raw = chartFixture(usdthb); raw.chart.result[0].meta.symbol = "THB=X";
+    expect(parseYahooChart(raw, usdthb, TEST_NOW).instrument.id).toBe("FX:USDTHB");
+    raw.chart.result[0].meta.symbol = "JPY=X";
+    expect(() => parseYahooChart(raw, usdthb, TEST_NOW)).toThrow("provider_instrument_mismatch");
+    const eur = { market: "FX", symbol: "EURTHB" } as const, cross = chartFixture(eur); cross.chart.result[0].meta.symbol = "THB=X";
+    expect(() => parseYahooChart(cross, eur, TEST_NOW)).toThrow("provider_instrument_mismatch");
+  });
   it("accepts only a currency instrument for a pair and never one for a listing", () => {
     expect(parseYahooChart(chartFixture(usdthb), usdthb, TEST_NOW).bars).toHaveLength(2);
     const pair = chartFixture(usdthb); pair.chart.result[0].meta.instrumentType = "EQUITY";
