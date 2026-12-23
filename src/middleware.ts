@@ -8,6 +8,7 @@ import { applySecurityHeaders } from "./server/headers";
 import { protectedResourceMetadata } from "./server/mcp/endpoint";
 import { ensureCloudIntakeStarted } from "./server/cloud-intake";
 import { ensurePriceCollectorStarted } from "./server/market-prices/collector";
+import { portfolioEnabled } from "./server/portfolio/store";
 
 function redirectTo(path: string): Response {
   return new Response(null, { status: 302, headers: { Location: path } });
@@ -15,7 +16,7 @@ function redirectTo(path: string): Response {
 
 // Routes that legitimately exist under /api. Anything else under /api — and
 // any JSON-shaped request to an unknown path — must fail loudly.
-const API_PREFIXES = ["/api/health", "/api/mcp", "/api/save-analysis", "/api/safe-edit", "/api/safe-edit-approval", "/api/market-prices-drive", "/api/market-prices-drive/callback", "/api/intake-worker", "/api/auth/", "/api/rpc/", "/api/attachment"];
+const API_PREFIXES = ["/api/health", "/api/mcp", "/api/save-analysis", "/api/safe-edit", "/api/portfolio", "/api/safe-edit-approval", "/api/market-prices-drive", "/api/market-prices-drive/callback", "/api/intake-worker", "/api/auth/", "/api/rpc/", "/api/attachment"];
 
 function isKnownApiPath(pathname: string): boolean {
   return API_PREFIXES.some((p) => (p.endsWith("/") ? pathname.startsWith(p) : pathname === p));
@@ -131,6 +132,10 @@ export default createMiddleware({
         const { auth, runAuthMigrations } = await import("./server/auth");
         await runAuthMigrations();
         return stripIssParamSupport(await oauthProviderOpenIdConfigMetadata(auth)(event.request));
+      }
+      if (discovery === "portfolio-protected-resource") {
+        if (!portfolioEnabled()) return notFoundJson(url.pathname);
+        return new Response(JSON.stringify(protectedResourceMetadata("portfolio")), { headers: { "Content-Type": "application/json" } });
       }
       if (discovery === "protected-resource" || discovery === "save-protected-resource" || discovery === "edit-protected-resource") {
         return new Response(
