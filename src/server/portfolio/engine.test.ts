@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { performance, propose, replay, view, xirr, LedgerError } from "./engine";
+import { D, performance, propose, replay, view, xirr, LedgerError } from "./engine";
 import { entrySchema, type Entry, type LoggedEntry } from "./schema";
 import { Decimal } from "decimal.js";
 
@@ -91,6 +91,12 @@ describe("unknown is not zero", () => {
     expect(view(usd, "2026-11-01").totals.nav).toBeNull();
     expect(view(add(usd, { type: "fx_rate", date: "2026-11-01", source, base: "THB", quote: "USD", rate: "0.025" }), "2026-11-01").totals.nav).toBe("4000");
   });
+  it("uses the newer of a recorded and an outside rate, and names the one used", () => {
+    const log = book(snapshot("2026-11-01", [cash("USD", "10")]), { type: "fx_rate", date: "2026-11-01", source, base: "USD", quote: "THB", rate: "35" });
+    const cached = (date: string) => view(log, "2026-11-03", { price: () => null, rate: () => ({ date, rate: new D(36), source: "cache" }) });
+    expect(cached("2026-11-03")).toMatchObject({ totals: { nav: "360" }, fx: [{ currency: "USD", rate: "36", date: "2026-11-03", source: "cache" }] });
+    expect(cached("2026-11-01")).toMatchObject({ totals: { nav: "350" }, fx: [{ rate: "35", source: "synthetic" }] });
+  });
   it("flags stale prices", () => {
     const log = book(snapshot("2026-11-01", [cash("THB", "0")], [{ instrumentId: "X", quantity: "1", cost: "1", price: "2" }]));
     expect(view(log, "2026-11-08").quality.stale).toEqual([]);
@@ -122,7 +128,7 @@ describe("instruments", () => {
   });
   it("uses the newer of a recorded mark and an outside price", () => {
     const log = book(snapshot("2026-11-01", [cash("THB", "0")], [{ instrumentId: "X", quantity: "1", cost: "1", price: "10" }]));
-    const cached = (date: string) => view(log, "2026-11-03", () => ({ date, price: "12", source: "cache" })).totals.nav;
+    const cached = (date: string) => view(log, "2026-11-03", { price: () => ({ date, price: "12", source: "cache" }), rate: () => null }).totals.nav;
     expect(cached("2026-11-03")).toBe("12");
     expect(cached("2026-11-01")).toBe("10");
   });

@@ -17,7 +17,7 @@ import type { Entry, EntryOf, LoggedEntry } from "./schema.ts";
 export const METHOD = "avg-cost-trade-date/v1";
 export const STALE_DAYS = 7;
 
-const D = Decimal.clone({ precision: 40, rounding: Decimal.ROUND_HALF_EVEN });
+export const D = Decimal.clone({ precision: 40, rounding: Decimal.ROUND_HALF_EVEN });
 type Num = Decimal;
 type Unknown = Num | null;
 const dec = (v: string | null | undefined): Unknown => v == null ? null : new D(v);
@@ -26,8 +26,13 @@ const out = (v: Unknown, places = 12): string | null => v ? v.toDecimalPlaces(pl
 const days = (from: string, to: string) => (Date.parse(to) - Date.parse(from)) / 86_400_000;
 
 export type Mark = { price: string; date: string; source: string };
-/** Latest price at or before a date from outside the log, or null. */
-export type PriceLookup = (instrument: EntryOf<"instrument">, asOf: string) => Mark | null;
+/** Latest price and exchange rate at or before a date from outside the log, or null. */
+export interface PriceLookup {
+  price(instrument: EntryOf<"instrument">, asOf: string): Mark | null;
+  rate(from: string, to: string, asOf: string): Rate | null;
+}
+/** Units of the second currency per 1 of the first. */
+export type Rate = { rate: Num; date: string; source: string };
 export type Issue = { code: string; seq?: number; accountId?: string; instrumentId?: string; currency?: string; date?: string; detail?: string };
 
 interface Position { quantity: Num; cost: Unknown }
@@ -212,20 +217,20 @@ function compare(before: Account, e: EntryOf<"snapshot">, seq: number): Issue[] 
 
 /** Prices and FX known to the log, plus an optional outside price source. */
 function quotes(log: LoggedEntry[], external?: PriceLookup) {
-  const marks = new Map<string, (Mark & { seq: number })[]>(), rates = new Map<string, { date: string; rate: string; seq: number }[]>();
+  const marks = new Map<string, (Mark & { seq: number })[]>(), rates = new Map<string, { date: string; rate: string; source: string; seq: number }[]>();
   const add = <T>(map: Map<string, T[]>, key: string, value: T) => { const list = map.get(key); if (list) list.push(value); else map.set(key, [value]); };
   const splits: EntryOf<"split">[] = [];
   for (const { seq, entry: e } of effective(log)) {
     if (e.type === "mark") add(marks, e.instrumentId, { date: e.date, price: e.price, source: e.source.kind, seq });
     if (e.type === "snapshot") for (const p of e.positions) if (p.price != null) add(marks, p.instrumentId, { date: e.date, price: p.price, source: e.source.kind, seq });
-    if (e.type === "fx_rate") add(rates, `${e.base}/${e.quote}`, { date: e.date, rate: e.rate, seq });
+    if (e.type === "fx_rate") add(rates, `${e.base}/${e.quote}`, { date: e.date, rate: e.rate, source: e.source.kind, seq });
     if (e.type === "split") splits.push(e);
   }
   const latest = <T extends { date: string; seq: number }>(list: T[] | undefined, asOf: string) =>
     list?.filter(m => m.date <= asOf).reduce<T | null>((a, b) => !a || b.date > a.date || (b.date === a.date && b.seq > a.seq) ? b : a, null) ?? null;
   return {
     price(instrument: EntryOf<"instrument">, asOf: string): Mark | null {
-      const own = latest(marks.get(instrument.instrumentId), asOf), other = external?.(instrument, asOf) ?? null;
+      const own = latest(marks.get(instrument.instrumentId), asOf), other = external?.price(instrument, asOf) ?? null;
       // A recorded mark wins a tie: it is the figure the owner or broker stated.
       const best = other && (!own || other.date > own.date) ? other : own;
       if (!best) return null;
@@ -233,11 +238,13 @@ function quotes(log: LoggedEntry[], external?: PriceLookup) {
       if (splits.some(s => s.instrumentId === instrument.instrumentId && s.date > best.date && s.date <= asOf)) return null;
       return { date: best.date, price: best.price, source: best.source };
     },
-    rate(from: string, to: string, asOf: string): { rate: Num; date: string } | null {
-      if (from === to) return { rate: new D(1), date: asOf };
+    rate(from: string, to: string, asOf: string): Rate | null {
+      if (from === to) return { rate: new D(1), date: asOf, source: "identity" };
       const direct = latest(rates.get(`${from}/${to}`), asOf), inverse = latest(rates.get(`${to}/${from}`), asOf);
-      if (direct && (!inverse || direct.date >= inverse.date)) return { rate: new D(direct.rate), date: direct.date };
-      return inverse && { rate: new D(1).div(inverse.rate), date: inverse.date };
+      const own = direct && (!inverse || direct.date >= inverse.date) ? { rate: new D(direct.rate), date: direct.date, source: direct.source }
+        : inverse && { rate: new D(1).div(inverse.rate), date: inverse.date, source: inverse.source };
+      const other = external?.rate(from, to, asOf) ?? null;
+      return other && (!own || other.date > own.date) ? other : own;
     },
   };
 }
@@ -245,11 +252,12 @@ type Quotes = ReturnType<typeof quotes>;
 
 function valuate(state: State, q: Quotes) {
   const base = state.portfolio?.baseCurrency ?? "THB", missing: Issue[] = [], stale: Issue[] = [];
-  const noted = new Set<string>();
+  const noted = new Set<string>(), rates: ({ currency: string } & Rate)[] = [];
   const fx = (currency: string): Num | null => {
     const r = q.rate(currency, base, state.asOf);
     if (!noted.has(currency)) {
       noted.add(currency);
+      if (r && currency !== base) rates.push({ currency, ...r });
       if (!r) missing.push({ code: "missing_fx", currency });
       else if (days(r.date, state.asOf) > STALE_DAYS) stale.push({ code: "stale_fx", currency, date: r.date });
     }
@@ -283,7 +291,7 @@ function valuate(state: State, q: Quotes) {
   const complete = state.accounts.size > 0 && [...state.accountDefs.keys()].every(k => state.accounts.has(k)) &&
     positions.every(p => p.baseValue) && cash.every(c => c.baseNet);
   const securities = total(positions.map(p => p.baseValue)), netCash = total(cash.map(c => c.baseNet));
-  return { base, missing, stale, positions, cash, convert, securities, netCash, complete, nav: complete ? securities.plus(netCash) : null };
+  return { base, missing, stale, rates, positions, cash, convert, securities, netCash, complete, nav: complete ? securities.plus(netCash) : null };
 }
 
 export function view(log: LoggedEntry[], asOf: string, external?: PriceLookup) {
@@ -329,6 +337,7 @@ export function view(log: LoggedEntry[], asOf: string, external?: PriceLookup) {
       realizedSinceBaseline: out(sumBase(k => ({ value: state.results.get(k)!.realized, currency: currencyOf(k) }), results)),
       incomeSinceBaseline: out(sumBase(k => ({ value: state.results.get(k)!.income, currency: currencyOf(k) }), results)),
     },
+    fx: v.rates.map(r => ({ currency: r.currency, rate: out(r.rate), date: r.date, source: r.source })),
     weightBasis: v.nav ? "nav" as const : "priced_securities_only" as const,
     accounts: [...state.accountDefs.values()].map(a => ({ accountId: a.accountId, label: a.label, broker: a.broker ?? null,
       baseline: state.accounts.get(a.accountId)?.baseline ?? null, lastSnapshot: state.accounts.get(a.accountId)?.line ?? null })),
