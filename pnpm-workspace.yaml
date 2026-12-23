@@ -26,6 +26,7 @@ overrides:
   vite: 6.4.6 # GHSA-587h-7wmj-h5pm, GHSA-p4f5-76q4-ffq7; exact patched Vite 6
   zod: ^4.6.6 # GHSA-mrhx-c7xc-m3w5; compatibility verified by regression suite
   node-forge: 1.4.3 # 2026 high advisories plus Ed25519/TLS/ReDoS fixes after 1.4.2 (PR #180); Vinxi/listhen transitive TLS helper
+  parse5: ^8.1.1 # GHSA-wp8c-jm64-5g84; build-time only, reached through babel-preset-solid
 
 # CI fails on a high or critical advisory in a production dependency. An
 # advisory that has been reviewed and found not to apply goes here, with

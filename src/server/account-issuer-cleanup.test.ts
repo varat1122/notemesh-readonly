@@ -58,7 +58,7 @@ const columns = async () => {
 };
 
 describe("PR #135 account.issuer cleanup procedure", () => {
-  it("reports without changing anything, then cleans so 1.7.7 boots and the admin signs in", async () => {
+  it("reports without changing anything, then cleans so 1.7.16 boots and the admin signs in", async () => {
     const file = await legacyInstance();
 
     const check = cleanupAccountIssuer(file);
