@@ -63,7 +63,11 @@ Every result carries its method label. Changing a rule means a new label.
   them at the valuation rate, so currency gain is not separated.
 - A DR trades in its own currency and is never multiplied by FX. `issuer` and
   `exposureCurrency` carry its economic exposure.
-- A price older than 7 days is flagged. A price from before a split is not used.
+- Exchange rates come from recorded `fx_rate` entries and the price cache, newest
+  first; a recorded rate wins on the same day. Cache rates between two non-USD
+  currencies go through USD, with both legs from the same day. The view lists each
+  rate used with its date and source.
+- A price or rate older than 7 days is flagged. A price from before a split is not used.
 - TWR links sub-periods at each deposit or withdrawal, taken at end of day, and
   needs a complete, fresh valuation on each of those dates. XIRR is withheld when
   the cash flows change sign more than once. Neither is given across an

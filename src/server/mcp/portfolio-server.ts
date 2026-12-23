@@ -2,15 +2,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { McpAccess } from "./server";
 import { canPortfolio, oauthChallenge } from "./endpoint";
-import { effective, LedgerError, performance, view } from "../portfolio/engine";
-import { entrySchema, isoDay, portfolioId, type EntryOf, type LoggedEntry } from "../portfolio/schema";
+import { LedgerError, performance, view } from "../portfolio/engine";
+import { entrySchema, isoDay, portfolioId } from "../portfolio/schema";
 import { commit, listEntries, listPortfolios, operationStatus, prepare, readLog, requireLog } from "../portfolio/store";
 import { assertPriceRefs, cachedPrices } from "../portfolio/prices";
 
 const read = { annotations: { readOnlyHint: true, openWorldHint: false }, _meta: { securitySchemes: [{ type: "oauth2", scopes: ["portfolio:read"] }] } };
 const write = { _meta: { securitySchemes: [{ type: "oauth2", scopes: ["portfolio:read", "portfolio:write"] }] } };
-const instrumentsOf = (log: LoggedEntry[]) => [...new Map(effective(log).flatMap(l => l.entry.type === "instrument"
-  ? [[l.entry.instrumentId, l.entry] as [string, EntryOf<"instrument">]] : [])).values()];
 
 export function createPortfolioMcpServer(access: McpAccess): McpServer {
   const server = new McpServer({ name: "investment-os-portfolio", title: "Investment OS — Portfolio", version: "1.0.0" }, {
@@ -37,13 +35,13 @@ export function createPortfolioMcpServer(access: McpAccess): McpServer {
     description: "Holdings, cash, liabilities, NAV, P&L, exposure and data quality at the end of a date. NAV is null when anything needed is unknown.",
     inputSchema: { portfolioId, asOf: isoDay } }, a => run(false, async () => {
       const log = requireLog(a.portfolioId);
-      return { portfolioId: a.portfolioId, ...view(log, a.asOf, await cachedPrices(instrumentsOf(log), a.asOf)) };
+      return { portfolioId: a.portfolioId, ...view(log, a.asOf, await cachedPrices(log, a.asOf)) };
     }));
   server.registerTool("portfolio_performance", { title: "Portfolio performance", ...read,
     description: "Time-weighted return, XIRR and NAV history between two dates, or the reasons they cannot be measured.",
     inputSchema: { portfolioId, from: isoDay, to: isoDay } }, a => run(false, async () => {
       const log = requireLog(a.portfolioId);
-      return { portfolioId: a.portfolioId, ...performance(log, a.from, a.to, await cachedPrices(instrumentsOf(log), a.to)) };
+      return { portfolioId: a.portfolioId, ...performance(log, a.from, a.to, await cachedPrices(log, a.to)) };
     }));
   server.registerTool("portfolio_entries", { title: "Read ledger entries", ...read,
     description: "The append-only log with who recorded what and when, oldest first. Follow nextAfterSeq for a complete export.",
@@ -57,9 +55,9 @@ export function createPortfolioMcpServer(access: McpAccess): McpServer {
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { portfolioId, idempotencyKey: z.string().min(8).max(100), entries: z.array(entrySchema).min(1).max(500) } }, a => run(true, async () => {
       assertPriceRefs(a.entries);
-      const defined = a.entries.map((entry, i) => ({ seq: i + 1, entry }));
+      const log = readLog(a.portfolioId), next = [...log, ...a.entries.map((entry, i) => ({ seq: log.length + i + 1, entry }))];
       const today = new Date().toISOString().slice(0, 10);
-      return prepare(a, actor, await cachedPrices(instrumentsOf([...readLog(a.portfolioId), ...defined]), today));
+      return prepare(a, actor, await cachedPrices(next, today));
     }));
   server.registerTool("portfolio_commit", { title: "Record portfolio entries", ...write,
     description: "Append a prepared operation to the canonical ledger after the owner has seen its preview. Repeating it returns the same receipt.",

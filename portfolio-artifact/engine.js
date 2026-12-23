@@ -15,7 +15,7 @@ import { Decimal } from "./decimal.mjs";
  */
 export const METHOD = "avg-cost-trade-date/v1";
 export const STALE_DAYS = 7;
-const D = Decimal.clone({ precision: 40, rounding: Decimal.ROUND_HALF_EVEN });
+export const D = Decimal.clone({ precision: 40, rounding: Decimal.ROUND_HALF_EVEN });
 const dec = (v) => v == null ? null : new D(v);
 const plus = (a, b) => a && b ? a.plus(b) : null;
 const out = (v, places = 12) => v ? v.toDecimalPlaces(places).toFixed() : null;
@@ -236,14 +236,14 @@ function quotes(log, external) {
                 if (p.price != null)
                     add(marks, p.instrumentId, { date: e.date, price: p.price, source: e.source.kind, seq });
         if (e.type === "fx_rate")
-            add(rates, `${e.base}/${e.quote}`, { date: e.date, rate: e.rate, seq });
+            add(rates, `${e.base}/${e.quote}`, { date: e.date, rate: e.rate, source: e.source.kind, seq });
         if (e.type === "split")
             splits.push(e);
     }
     const latest = (list, asOf) => list?.filter(m => m.date <= asOf).reduce((a, b) => !a || b.date > a.date || (b.date === a.date && b.seq > a.seq) ? b : a, null) ?? null;
     return {
         price(instrument, asOf) {
-            const own = latest(marks.get(instrument.instrumentId), asOf), other = external?.(instrument, asOf) ?? null;
+            const own = latest(marks.get(instrument.instrumentId), asOf), other = external?.price(instrument, asOf) ?? null;
             // A recorded mark wins a tie: it is the figure the owner or broker stated.
             const best = other && (!own || other.date > own.date) ? other : own;
             if (!best)
@@ -255,21 +255,24 @@ function quotes(log, external) {
         },
         rate(from, to, asOf) {
             if (from === to)
-                return { rate: new D(1), date: asOf };
+                return { rate: new D(1), date: asOf, source: "identity" };
             const direct = latest(rates.get(`${from}/${to}`), asOf), inverse = latest(rates.get(`${to}/${from}`), asOf);
-            if (direct && (!inverse || direct.date >= inverse.date))
-                return { rate: new D(direct.rate), date: direct.date };
-            return inverse && { rate: new D(1).div(inverse.rate), date: inverse.date };
+            const own = direct && (!inverse || direct.date >= inverse.date) ? { rate: new D(direct.rate), date: direct.date, source: direct.source }
+                : inverse && { rate: new D(1).div(inverse.rate), date: inverse.date, source: inverse.source };
+            const other = external?.rate(from, to, asOf) ?? null;
+            return other && (!own || other.date > own.date) ? other : own;
         },
     };
 }
 function valuate(state, q) {
     const base = state.portfolio?.baseCurrency ?? "THB", missing = [], stale = [];
-    const noted = new Set();
+    const noted = new Set(), rates = [];
     const fx = (currency) => {
         const r = q.rate(currency, base, state.asOf);
         if (!noted.has(currency)) {
             noted.add(currency);
+            if (r && currency !== base)
+                rates.push({ currency, ...r });
             if (!r)
                 missing.push({ code: "missing_fx", currency });
             else if (days(r.date, state.asOf) > STALE_DAYS)
@@ -315,7 +318,7 @@ function valuate(state, q) {
     const complete = state.accounts.size > 0 && [...state.accountDefs.keys()].every(k => state.accounts.has(k)) &&
         positions.every(p => p.baseValue) && cash.every(c => c.baseNet);
     const securities = total(positions.map(p => p.baseValue)), netCash = total(cash.map(c => c.baseNet));
-    return { base, missing, stale, positions, cash, convert, securities, netCash, complete, nav: complete ? securities.plus(netCash) : null };
+    return { base, missing, stale, rates, positions, cash, convert, securities, netCash, complete, nav: complete ? securities.plus(netCash) : null };
 }
 export function view(log, asOf, external) {
     const state = replay(log, asOf), q = quotes(log, external), v = valuate(state, q);
@@ -360,6 +363,7 @@ export function view(log, asOf, external) {
             realizedSinceBaseline: out(sumBase(k => ({ value: state.results.get(k).realized, currency: currencyOf(k) }), results)),
             incomeSinceBaseline: out(sumBase(k => ({ value: state.results.get(k).income, currency: currencyOf(k) }), results)),
         },
+        fx: v.rates.map(r => ({ currency: r.currency, rate: out(r.rate), date: r.date, source: r.source })),
         weightBasis: v.nav ? "nav" : "priced_securities_only",
         accounts: [...state.accountDefs.values()].map(a => ({ accountId: a.accountId, label: a.label, broker: a.broker ?? null,
             baseline: state.accounts.get(a.accountId)?.baseline ?? null, lastSnapshot: state.accounts.get(a.accountId)?.line ?? null })),
