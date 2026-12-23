@@ -95,7 +95,7 @@ async function route(token:string){
 const expected=(credential:string,firstFailure="NONE",session="UNKNOWN")=>({
   credential,firstFailure,session,outcome:firstFailure==="NONE"?"PASS":"HOLD",receiptActorMatch:true
 });
-it.each(["JWT","OPAQUE"])("provider 1.7.7 %s healthy, disabled, refreshed stale session",async kind=>{
+it.each(["JWT","OPAQUE"])("provider 1.7.16 %s healthy, disabled, refreshed stale session",async kind=>{
   const resource=kind==="JWT"?origin+"/api/safe-edit":"";
   const c=await connect(scopes,resource);
   await seed("oauth:"+c.clientId);
