@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { instrument, isoDate, PRICE_POLICY, PriceError, type InstrumentInput, type PriceBar, type PriceSnapshot } from "./model.ts";
 
 export function priceDatabaseLimit(): number {
-  const mb = Number(process.env.MARKET_PRICES_MAX_DB_MB ?? "4");
+  const mb = Number(process.env.MARKET_PRICES_MAX_DB_MB ?? "16");
   if (![4, 8, 16].includes(mb)) throw new PriceError("invalid_price_database_limit");
   return mb * 1024 * 1024;
 }

@@ -22,10 +22,14 @@ export const DEFAULT_OAUTH_SCOPES = [
   "inbox:submit",
 ] as const;
 // Registration eligibility is not a grant. Safe Edit requires an explicit scope request and new consent.
-export const OAUTH_SCOPES = [...DEFAULT_OAUTH_SCOPES, "vault:edit"] as const;
+// Advertised only once the owner turns the portfolio on, so a deployment without
+// it offers clients exactly what it did before.
+const portfolio = process.env.PORTFOLIO_ENABLED === "1";
+export const OAUTH_SCOPES: string[] = [...DEFAULT_OAUTH_SCOPES, "vault:edit", ...(portfolio ? PORTFOLIO_SCOPES : [])];
 import crypto from "node:crypto";
 import { db } from "./db";
 import { env } from "./env";
+import { PORTFOLIO_SCOPES } from "./mcp/endpoint";
 import { authLog } from "./auth-logger";
 import { userCount, withinClaimWindow, CLAIM_WINDOW_MINUTES, installSingleAdminGuard, extraAdminAccounts } from "./claim";
 import { audit } from "./audit";
@@ -296,6 +300,7 @@ export const auth = betterAuth({
         { identifier: `${env.baseUrl}/api/mcp`, allowedScopes: [...DEFAULT_OAUTH_SCOPES] },
         { identifier: `${env.baseUrl}/api/save-analysis`, allowedScopes: [...DEFAULT_OAUTH_SCOPES] },
         { identifier: `${env.baseUrl}/api/safe-edit`, allowedScopes: ["openid", "profile", "email", "offline_access", "vault:read", "vault:edit"] },
+        ...(portfolio ? [{ identifier: `${env.baseUrl}/api/portfolio`, allowedScopes: ["openid", "profile", "email", "offline_access", ...PORTFOLIO_SCOPES] }] : []),
         { identifier: env.baseUrl, allowedScopes: [...DEFAULT_OAUTH_SCOPES] },
       ],
       // 1.7 also links each client to the resources it may request, and
@@ -306,7 +311,7 @@ export const auth = betterAuth({
       // linking can tell apart, so it is off; what closed the advisory is the
       // grant-bound audience above, which stays on.
       enforcePerClientResources: false,
-      clientRegistrationDefaultResources: [`${env.baseUrl}/api/mcp`, `${env.baseUrl}/api/save-analysis`, `${env.baseUrl}/api/safe-edit`, env.baseUrl],
+      clientRegistrationDefaultResources: [`${env.baseUrl}/api/mcp`, `${env.baseUrl}/api/save-analysis`, `${env.baseUrl}/api/safe-edit`, ...(portfolio ? [`${env.baseUrl}/api/portfolio`] : []), env.baseUrl],
       silenceWarnings: {
         // The plugin warns on every boot that
         // /.well-known/oauth-authorization-server/api/auth may not exist. It

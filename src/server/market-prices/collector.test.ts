@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { refreshPrices, scheduledCutoff, priceWatchlist } from "./collector";
 import { PriceStore, priceDbPath } from "./store";
-import { PILOT_INSTRUMENTS, PriceError, type InstrumentInput } from "./model";
+import { PILOT_INSTRUMENTS, PriceError, instrument, type InstrumentInput } from "./model";
 import { parseYahooChart } from "./yahoo";
 import { chartFixture, TEST_NOW } from "./fixtures";
 
@@ -14,23 +14,28 @@ afterEach(() => { vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: 
 const pause = vi.fn(async () => {});
 const fetcher = vi.fn(async (input: InstrumentInput, options: { now?: Date } = {}) => parseYahooChart(chartFixture(input), input, options.now ?? TEST_NOW));
 
-it("refreshes four markets once daily and permits the post-06:00 refresh after an earlier boot", async () => {
+it("refreshes the default watchlist once daily and permits the post-06:00 refresh after an earlier boot", async () => {
   const before = new Date("2026-10-16T03:00Z");
   expect(scheduledCutoff(before)).toBe(Date.parse("2026-10-15T06:00Z"));
   const first = await refreshPrices({ now: before, fetcher, pause });
-  expect(first.results.filter(r => r.status === "updated")).toHaveLength(8);
+  expect(first.results.filter(r => r.status === "updated")).toHaveLength(priceWatchlist().length);
   const next = await refreshPrices({ now: TEST_NOW, fetcher, pause });
   expect(next.results.every(r => r.status === "updated")).toBe(true);
   const sameDay = await refreshPrices({ now: TEST_NOW, fetcher, pause });
   expect(sameDay.results.every(r => r.status === "not_due")).toBe(true);
   expect(scheduledCutoff(TEST_NOW)).toBe(Date.parse("2026-10-16T06:00Z"));
 });
+it("covers FX, Thai DRs and shares by default, each once", () => {
+  const ids = priceWatchlist().map(i => instrument(i).id);
+  expect(new Set(ids).size).toBe(ids.length);
+  expect(ids).toEqual(expect.arrayContaining(["FX:USDTHB", "FX:USDHKD", "FX:USDJPY", "TH:NVDA80", "US:NVDA", "HK:0700", "JP:6758"]));
+});
 it("records individual failures while retaining usable cached bars", async () => {
   await refreshPrices({ now: TEST_NOW, fetcher, pause });
   const failed = await refreshPrices({ now: TEST_NOW, force: true, pause, fetcher: async () => { throw new PriceError("provider_unavailable"); } });
   expect(failed.status).toBe("partial_failure");
   const store = new PriceStore(priceDbPath());
-  try { expect(store.read(PILOT_INSTRUMENTS[0]).total).toBe(2); expect(store.instruments()).toHaveLength(8); }
+  try { expect(store.read(PILOT_INSTRUMENTS[0]).total).toBe(2); expect(store.instruments()).toHaveLength(priceWatchlist().length); }
   finally { store.close(); }
 });
 it("stops the entire provider after 429 and respects durable cooldown even with force", async () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { instrument, PILOT_INSTRUMENTS, isoDate, localDate } from "./model";
+import { instrument, PILOT_INSTRUMENTS, isoDate, localDate, type InstrumentInput } from "./model";
 import { fetchYahooDaily, parseYahooChart } from "./yahoo";
 import { chartFixture, TEST_NOW } from "./fixtures";
 
@@ -16,6 +16,36 @@ describe("four-market identity and dates", () => {
     expect(localDate(Date.parse("2026-10-16T02:00Z"), "Asia/Tokyo")).toBe("2026-10-16");
     expect(isoDate.safeParse("2024-02-29").success).toBe(true);
     expect(isoDate.safeParse("2026-02-29").success).toBe(false);
+  });
+});
+
+describe("currency pairs", () => {
+  const usdthb = { market: "FX", symbol: "USDTHB" } as const;
+  it("quotes a pair in its second currency", () => {
+    expect(instrument(usdthb)).toMatchObject({ id: "FX:USDTHB", yahooSymbol: "USDTHB=X", currency: "THB", timeZone: "Europe/London" });
+    for (const symbol of ["USD", "USDUSD", "USDTHB=X", "THB=X"]) expect(() => instrument({ market: "FX", symbol })).toThrow();
+  });
+  it("quarantines up to 10% of a pair's bars, where a listing allows ten", () => {
+    const chart = (input: InstrumentInput, invalid: number) => {
+      const raw = chartFixture(input), result = raw.chart.result[0], n = 200;
+      result.timestamp = Array.from({ length: n }, (_, i) => TEST_NOW.getTime() / 1000 - (n - i) * 86400);
+      const fill = (value: number) => Array.from({ length: n }, () => value);
+      result.indicators.quote[0] = { open: fill(11), high: fill(12), low: fill(10), close: fill(11), volume: fill(0) };
+      result.indicators.adjclose[0].adjclose = fill(11);
+      for (let i = 0; i < invalid; i++) result.indicators.quote[0].close[i] = 12.1;
+      return () => parseYahooChart(raw, input, TEST_NOW);
+    };
+    const parsed = chart(usdthb, 15)();
+    expect([parsed.bars.length, parsed.quarantinedBars.length]).toEqual([185, 15]);
+    expect(chart(usdthb, 25)).toThrow("too_many_invalid_provider_bars");
+    expect(chart({ market: "US", symbol: "NVDA" }, 11)).toThrow("too_many_invalid_provider_bars");
+  });
+  it("accepts only a currency instrument for a pair and never one for a listing", () => {
+    expect(parseYahooChart(chartFixture(usdthb), usdthb, TEST_NOW).bars).toHaveLength(2);
+    const pair = chartFixture(usdthb); pair.chart.result[0].meta.instrumentType = "EQUITY";
+    expect(() => parseYahooChart(pair, usdthb, TEST_NOW)).toThrow("provider_instrument_mismatch");
+    const stock = chartFixture(); stock.chart.result[0].meta.instrumentType = "CURRENCY";
+    expect(() => parseYahooChart(stock, { market: "US", symbol: "NVDA" }, TEST_NOW)).toThrow("provider_instrument_mismatch");
   });
 });
 

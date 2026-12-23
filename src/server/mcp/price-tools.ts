@@ -22,7 +22,7 @@ export function registerPriceTools(server: McpServer): void {
   server.registerTool("read_price_bars", {
     title: "Read daily OHLCV", annotations,
     description: "Read cached daily OHLCV and separate provider adjustedClose, dividends and splits. Conservative next-day data, not live quotes. Inspect fetchedAt and refresh errors. Never substitute a DR/ADR or other listing. Drive mode may download the requested verified price partition. This tool cannot fetch source quotes, change prices, write notes or refresh data.",
-    inputSchema: { market: marketSchema, symbol: z.string().min(1).max(20).describe("Local symbol without Yahoo suffix, e.g. NVDA / PTT / 9988 / 7203"),
+    inputSchema: { market: marketSchema, symbol: z.string().min(1).max(20).describe("Local symbol without Yahoo suffix, e.g. NVDA / PTT / NVDA80 (Thai DR) / 9988 / 7203; for market FX, a pair such as USDTHB = THB per 1 USD"),
       start: isoDate.optional().describe("Inclusive exchange-local date"), end: isoDate.optional().describe("Inclusive exchange-local date"),
       limit: z.number().int().min(1).max(1500).default(100).describe("Latest bars in range, returned oldest first; narrow dates for earlier history") },
   }, ({ market, symbol, start, end, limit }) => reply(() => readCachedPrices(store => store.read({ market, symbol }, start, end, limit), [{ market, symbol }])));

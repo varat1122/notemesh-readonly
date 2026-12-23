@@ -9,7 +9,7 @@ One set of structured data should serve ChatGPT research, an eventual portfolio 
 | Knowledge | Existing Obsidian vault, source documents, claims and thesis history | Existing Read Only / Save Linked Notes / Safe Edit retained |
 | Market data | Daily price bars, listing identity, currency/timezone, corporate actions, quality issues, refresh receipts | SQLite collector, query service and read-only MCP tools |
 | Event research | Event identity, original publication time, affected listings, related source/claim/thesis versions and analysis runs | Read-only event-window calculation; persistent event registry is a next phase |
-| Portfolio | Accounts, exact executions, fees, transfers, FX conversions, cash events, lot allocations and decisions | Contract below; ledger/import/UI are not implemented or populated in this change |
+| Portfolio | Accounts, exact executions, fees, transfers, FX conversions, cash events, lot allocations and decisions | Contract below. The ledger is implemented behind a flag and holds no data; import and app UI are not (see [PORTFOLIO.md](PORTFOLIO.md)) |
 
 Do not turn every price bar into a Markdown note. A saved research note contains a compact result, data coverage, method version and links/IDs. Do not infer an executed trade from a research opinion, watchlist, price chart or portfolio snapshot.
 
