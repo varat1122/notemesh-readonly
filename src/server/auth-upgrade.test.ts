@@ -40,7 +40,7 @@ async function reshapeTo16() {
   d.close();
 }
 
-describe("Better Auth 1.7.7 account compatibility", () => {
+describe("Better Auth 1.7.16 account compatibility", () => {
   it("accepts a claimed 1.6-style database without issuer and preserves admin sign-in", async () => {
     const auth = await boot();
     await auth.api.signUpEmail({
