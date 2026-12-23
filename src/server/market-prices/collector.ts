@@ -1,20 +1,20 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { instrumentSchema, instrument, PILOT_INSTRUMENTS, BENCHMARKS, MAX_PRICE_INSTRUMENTS, PriceError, type InstrumentInput } from "./model.ts";
+import { instrumentSchema, instrument, PILOT_INSTRUMENTS, STARTER_INSTRUMENTS, BENCHMARKS, MAX_PRICE_INSTRUMENTS, PriceError, type InstrumentInput } from "./model.ts";
 import { PriceStore, priceDbPath } from "./store.ts";
 import { fetchYahooDaily } from "./yahoo.ts";
 
 export function priceWatchlist(): InstrumentInput[] {
   try {
     const value = process.env.MARKET_PRICES_WATCHLIST ? JSON.parse(process.env.MARKET_PRICES_WATCHLIST) :
-      [...PILOT_INSTRUMENTS, ...Object.values(BENCHMARKS).map(({ market, symbol }) => ({ market, symbol }))];
+      [...PILOT_INSTRUMENTS, ...Object.values(BENCHMARKS).map(({ market, symbol }) => ({ market, symbol })), ...STARTER_INSTRUMENTS];
     const list = z.array(instrumentSchema).min(1).max(MAX_PRICE_INSTRUMENTS).parse(value);
     if (new Set(list.map(i => instrument(i).id)).size !== list.length) throw new Error("duplicate");
     return list;
   } catch { throw new PriceError("invalid_price_watchlist"); }
 }
 
-// Run after 06:00 UTC (13:00 Bangkok): the previous session date has ended in all four markets.
+// Run after 06:00 UTC (13:00 Bangkok): the previous session date has ended in all four markets and in London (FX).
 // A boot-time preview before that time does not consume the next scheduled refresh.
 export function scheduledCutoff(now: Date): number {
   const scheduled = new Date(now);

@@ -68,8 +68,8 @@ it("fails closed on disk reserve and keeps prior data", () => {
   expect(() => store.save(snapshot())).toThrow("insufficient_price_disk_reserve");
   expect(store.read(input).total).toBe(2);
 });
-it("uses a small pilot budget and exposes reserve arithmetic without reducing the vault reserve", () => {
-  expect(priceDatabaseLimit()).toBe(4 * 1024 * 1024);
+it("uses a bounded budget and exposes reserve arithmetic without reducing the vault reserve", () => {
+  expect(priceDatabaseLimit()).toBe(16 * 1024 * 1024);
   vi.stubEnv("MARKET_PRICES_MAX_DB_MB", "8"); expect(priceDatabaseLimit()).toBe(8 * 1024 * 1024);
   vi.stubEnv("MARKET_PRICES_MAX_DB_MB", "1"); expect(() => priceDatabaseLimit()).toThrow("invalid_price_database_limit");
   vi.stubEnv("MARKET_PRICES_MAX_DB_MB", "4");

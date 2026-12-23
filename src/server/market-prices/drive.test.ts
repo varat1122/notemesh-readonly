@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PriceStore } from "./store";
-import { PriceError, instrument, type PriceBar, type InstrumentInput } from "./model";
+import { PriceError, instrument, PILOT_INSTRUMENTS, BENCHMARKS, type PriceBar, type InstrumentInput } from "./model";
 import { DrivePriceCache } from "./drive-backend";
 import { packDriveArchive, unpackDriveArchive, GoogleDriveArchives, DRIVE_DB_LIMIT, type ArchiveRepository } from "./drive-archive";
 import { beginDriveConsent, finishDriveConsent, sealDriveCredential, driveAccessToken, DRIVE_SCOPE } from "./drive-auth";
@@ -23,8 +23,8 @@ beforeEach(() => {
   vi.stubEnv("MARKET_PRICES_DRIVE_SINGLE_WRITER", "1");
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); fs.rmSync(root, { recursive: true, force: true }); });
-const options = { now: TEST_NOW, pause: async () => {},
-  fetcher: async (input: { market: "US" | "TH" | "HK" | "JP"; symbol: string }) => parseYahooChart(chartFixture(input), input, TEST_NOW) };
+const options = { now: TEST_NOW, pause: async () => {}, watchlist: [...PILOT_INSTRUMENTS, ...Object.values(BENCHMARKS).map(({ market, symbol }) => ({ market, symbol }))],
+  fetcher: async (input: InstrumentInput) => parseYahooChart(chartFixture(input), input, TEST_NOW) };
 class MemoryRepository implements ArchiveRepository {
   files = new Map<string, Buffer>();
   writes = 0; reads = 0;

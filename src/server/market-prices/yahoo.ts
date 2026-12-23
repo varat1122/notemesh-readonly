@@ -31,7 +31,7 @@ export function parseYahooChart(body: unknown, input: InstrumentInput, now = new
   if (!parsed.success || parsed.data.chart.error || !parsed.data.chart.result) throw new PriceError("invalid_provider_response");
   const result = parsed.data.chart.result[0];
   if (result.meta.symbol.toUpperCase() !== target.yahooSymbol || result.meta.currency !== target.currency ||
-    result.meta.exchangeTimezoneName !== target.timeZone || !["EQUITY", "ETF"].includes(result.meta.instrumentType)) {
+    result.meta.exchangeTimezoneName !== target.timeZone || !(target.market === "FX" ? ["CURRENCY"] : ["EQUITY", "ETF"]).includes(result.meta.instrumentType)) {
     throw new PriceError("provider_instrument_mismatch");
   }
   const quote = result.indicators.quote[0];
@@ -60,7 +60,9 @@ export function parseYahooChart(body: unknown, input: InstrumentInput, now = new
   }
   snapshot.bars.sort((a, b) => a.date.localeCompare(b.date));
   if (!snapshot.bars.length) throw new PriceError("no_completed_bars");
-  if (snapshot.quarantinedBars.length > 10 || snapshot.quarantinedBars.length > snapshot.bars.length) throw new PriceError("too_many_invalid_provider_bars");
+  // About 4-5% of the provider's FX bars close just outside their own high/low. Drop those days, but keep the pair.
+  const maxQuarantined = target.market === "FX" ? Math.max(10, snapshot.bars.length * 0.1) : 10;
+  if (snapshot.quarantinedBars.length > maxQuarantined || snapshot.quarantinedBars.length > snapshot.bars.length) throw new PriceError("too_many_invalid_provider_bars");
   for (const [key, action] of Object.entries(result.events?.dividends ?? {})) {
     const date = localDate(action.date * 1000, target.timeZone);
     if (date >= start && date < today) snapshot.actions.push({ key: `dividend:${key}`, date, kind: "dividend", value: action.amount, denominator: null });
