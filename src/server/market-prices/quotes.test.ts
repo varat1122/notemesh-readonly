@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { gzipSync } from "node:zlib";
 import { drRegistry, searchDrs } from "./dr-registry";
+import { sealDrRegistry } from "./dr-registry-seal";
 import { fairDrQuotes, parseLatestQuote, resetQuotes } from "./quotes";
 
 // Synthetic DRs, ratios and prices.
@@ -9,7 +9,14 @@ const registry = { source: "synthetic", observedAt: "2026-10-01T00:00:00Z", drs:
   ["ABC01", "ISSUER B", "NASDAQ:ABC", "ABC Corp", "ABC", "USD", "50", "1"],
   ["HONG80", "ISSUER A", "HKEX:9", "Hong Holdings", "0009.HK", "HKD", "10", "1"],
 ] };
-const pack = (value: unknown) => gzipSync(JSON.stringify(value)).toString("base64");
+const sealed = vi.hoisted(() => ({ SEALED_DR_REGISTRY: "" }));
+vi.mock("./dr-registry.data.ts", () => sealed);
+let lists = 0;
+/** Puts a list in place of the committed one, with a key of its own as build.mjs does. */
+const install = (value: unknown) => {
+  const key = (++lists).toString(16).padStart(64, "0");
+  sealed.SEALED_DR_REGISTRY = sealDrRegistry(JSON.stringify(value), key); vi.stubEnv("FAIR_DR_REGISTRY_KEY", key);
+};
 const NOW = new Date("2026-10-16T03:00:00Z"), sec = (iso: string) => Date.parse(iso) / 1000;
 // US regular session 13:30-20:00 UTC on the 15th; after-hours to midnight.
 const US = { start: sec("2026-10-15T13:30Z"), end: sec("2026-10-15T20:00Z") };
@@ -29,7 +36,7 @@ const responses: Record<string, unknown> = {
 const symbolOf = (url: unknown) => decodeURIComponent(new URL(String(url)).pathname.split("/").at(-1)!);
 let network: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
-  resetQuotes(); vi.stubEnv("FAIR_DR_REGISTRY", pack(registry));
+  resetQuotes(); install(registry);
   network = vi.spyOn(globalThis, "fetch").mockImplementation(async url => Response.json(responses[symbolOf(url)]));
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -39,9 +46,13 @@ it("finds DRs by symbol, issuer or name and reports the registry's own date", ()
   expect(searchDrs("abc", 1)).toMatchObject({ total: 2, drs: [{ symbol: "ABC01", drUnits: "50", underlyingUnits: "1" }] });
   expect(searchDrs("issuer a hong", 9).drs.map(d => d.symbol)).toEqual(["HONG80"]);
 });
-it.each([["not base64 gzip", "x"], ["a duplicate DR", pack({ ...registry, drs: [registry.drs[0], registry.drs[0]] })],
-  ["a zero ratio", pack({ ...registry, drs: [[...registry.drs[0].slice(0, 6), "0", "1"]] })]])("refuses a registry with %s", (_, value) => {
-  vi.stubEnv("FAIR_DR_REGISTRY", value);
+it.each([["a duplicate DR", { ...registry, drs: [registry.drs[0], registry.drs[0]] }],
+  ["a zero ratio", { ...registry, drs: [[...registry.drs[0].slice(0, 6), "0", "1"]] }]])("refuses a registry with %s", (_, value) => {
+  install(value);
+  expect(() => drRegistry()).toThrow("invalid_dr_registry");
+});
+it.each([["another key", "f".repeat(64)], ["a malformed key", "x"]])("refuses %s", (_, key) => {
+  vi.stubEnv("FAIR_DR_REGISTRY_KEY", key);
   expect(() => drRegistry()).toThrow("invalid_dr_registry");
 });
 

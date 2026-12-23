@@ -1,9 +1,10 @@
-import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 import { PriceError } from "./model.ts";
+import { SEALED_DR_REGISTRY } from "./dr-registry.data.ts";
+import { openDrRegistry } from "./dr-registry-seal.ts";
 
-// The list comes from the owner's private workbook and this repository is public, so it is server configuration.
-// fair-dr-artifact/build.mjs builds the value of FAIR_DR_REGISTRY: base64 of gzipped JSON in this shape.
+// The list comes from the owner's private workbook and this repository is public, so dr-registry.data.ts holds it
+// encrypted and the server has the key. Both come from fair-dr-artifact/build.mjs. Every list gets a new key.
 const units = z.string().regex(/^\d{1,9}(\.\d{1,6})?$/).refine(v => Number(v) > 0);
 const registrySchema = z.object({
   source: z.string().min(1),
@@ -26,16 +27,15 @@ export interface DrTerms {
 }
 export interface DrRegistry { source: string; observedAt: string; drs: DrTerms[] }
 
-let cached: { raw: string; registry: DrRegistry } | undefined;
+let cached: { key: string; registry: DrRegistry } | undefined;
 export function drRegistry(): DrRegistry {
-  const raw = process.env.FAIR_DR_REGISTRY ?? "";
-  if (cached?.raw === raw) return cached.registry;
+  const key = process.env.FAIR_DR_REGISTRY_KEY ?? "";
+  if (cached?.key === key) return cached.registry;
   try {
-    const { source, observedAt, drs } = registrySchema.parse(JSON.parse(
-      gunzipSync(Buffer.from(raw, "base64"), { maxOutputLength: 1024 * 1024 }).toString("utf8")));
+    const { source, observedAt, drs } = registrySchema.parse(JSON.parse(openDrRegistry(SEALED_DR_REGISTRY, key)));
     const registry = { source, observedAt, drs: drs.map(([symbol, issuer, underlying, underlyingName, providerSymbol, currency, drUnits, underlyingUnits]) =>
       ({ symbol, issuer, underlying, underlyingName, providerSymbol, currency, drUnits, underlyingUnits })) };
-    cached = { raw, registry };
+    cached = { key, registry };
     return registry;
   } catch { throw new PriceError("invalid_dr_registry"); }
 }
