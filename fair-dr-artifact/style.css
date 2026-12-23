@@ -34,4 +34,8 @@ a{color:var(--teal)}label small{font-weight:400;color:var(--soft)}
 .sum{border-top:2px solid var(--ink);padding-top:10px}.sum strong{display:block;font-size:34px;line-height:1.2}
 .act{align-items:center;display:flex;flex-wrap:wrap;gap:10px}
 footer{padding-block:20px 40px;border-top:1px solid var(--line);color:var(--soft);font-size:14px;display:grid;gap:8px}footer p{max-width:85ch}
+#compare{display:grid;gap:8px;margin-bottom:28px}#compare:empty{display:none}#compare td:last-child,#compare th:last-child{text-align:right;font-size:15px}
+.head{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between}
+.tag{display:block;width:fit-content;margin-top:4px;padding:1px 7px;border:1px solid var(--teal);border-radius:4px;color:var(--teal);font-size:13px;font-weight:600}
+#hits .all{font-weight:800;color:var(--teal)}
 @media(max-width:600px){.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:grid;grid-template-columns:7em minmax(0,1fr);overflow-wrap:anywhere;border:0;padding:3px 0!important;text-align:left!important;max-width:none!important}.stack td::before{content:attr(data-l);color:var(--soft);font-size:14px}.stack td>*{grid-column:2}.stack .link{min-height:32px}}
