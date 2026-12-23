@@ -1,4 +1,4 @@
-import { Decimal } from "https://cdn.jsdelivr.net/npm/decimal.js@10.6.0/decimal.mjs";
+import { Decimal } from "./decimal.mjs";
 import { performance as measure, propose, view, METHOD } from "./engine.js";
 import { demoLog, DAY } from "./demo.js";
 
