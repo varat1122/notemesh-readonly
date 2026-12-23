@@ -76,3 +76,10 @@ Every result carries its method label. Changing a rule means a new label.
 Virtual sub-portfolios, file import, lot-level cost, DR ratio data, corporate
 actions other than splits, benchmark and attribution, risk limits, and a vault
 projection.
+
+## Portfolio Artifact
+
+`portfolio-artifact/` holds the source of the owner's page in Claude. It runs on
+synthetic data with this same engine: after changing `engine.ts`, run
+`node portfolio-artifact/build.mjs` and republish. Its real-portfolio view stays
+empty until the page can call this endpoint through a connector.
