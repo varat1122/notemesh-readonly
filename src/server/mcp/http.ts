@@ -5,9 +5,10 @@ import { createMcpServer, type McpAccess } from "./server";
 import { ensureIndexerStarted } from "../vault/indexer";
 import { startLoopLagMonitor, timed } from "./instrument";
 import { withToolAuthMetadata } from "./tool-auth";
-import { canSaveAnalysis, saveScopeRequired, canSafeEdit, editScopeRequired, type McpEndpoint } from "./endpoint";
+import { canSaveAnalysis, saveScopeRequired, canSafeEdit, editScopeRequired, canPortfolio, portfolioScopeRequired, type McpEndpoint } from "./endpoint";
 import { createSafeEditMcpServer } from "./safe-edit-server";
 import { createSaveMcpServer } from "./save-server";
+import { createPortfolioMcpServer } from "./portfolio-server";
 
 export const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -77,19 +78,20 @@ function forbidden(message: string): Response {
 export async function serveMcp(request: Request, access: McpAccess, endpoint: McpEndpoint = "research", markdownAuthority?: MarkdownAuthority): Promise<Response> {
   if (endpoint === "safe-edit" && !canSafeEdit(access)) return editScopeRequired();
   if (endpoint === "save-analysis" && !canSaveAnalysis(access)) return saveScopeRequired();
+  if (endpoint === "portfolio" && !canPortfolio(access)) return portfolioScopeRequired();
   // A credential that carries neither vault scope gets nothing. The read flag
   // used to be computed and then ignored — every read tool registered whatever
   // the token said — so a token with no scopes at all could list and open every
   // note. Refused here rather than by serving an empty tool list, because a
   // caller with no access should be told so, not handed a server that appears
   // to work and does nothing.
-  if (!access.read) {
+  if (endpoint !== "portfolio" && !access.read) {
     return forbidden("This credential does not carry the vault:read scope.");
   }
 
   startLoopLagMonitor();
   if (endpoint === "research") ensureIndexerStarted();
-  const server = endpoint === "safe-edit" ? createSafeEditMcpServer(access, markdownAuthority) : endpoint === "save-analysis" ? createSaveMcpServer(access) : createMcpServer(access, {
+  const server = endpoint === "portfolio" ? createPortfolioMcpServer(access) : endpoint === "safe-edit" ? createSafeEditMcpServer(access, markdownAuthority) : endpoint === "save-analysis" ? createSaveMcpServer(access) : createMcpServer(access, {
     host: request.headers.get("host"),
     forwardedProto: request.headers.get("x-forwarded-proto"),
   });
