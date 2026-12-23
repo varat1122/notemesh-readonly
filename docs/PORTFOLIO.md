@@ -69,7 +69,9 @@ Every result carries its method label. Changing a rule means a new label.
   the cash flows change sign more than once. Neither is given across an
   unexplained snapshot difference.
 - `legacyNetProfit` is the owner's historical "Market Value + Line Available −
-  capital base". It is separate from NAV and P&L.
+  capital base". It is separate from NAV and P&L. The capital base is fixed. Line
+  available is entered as reported, is never filled in from cash, and what it
+  contains is not defined in the vault records.
 
 ## Not implemented
 
