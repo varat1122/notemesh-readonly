@@ -126,9 +126,10 @@ export class PriceStore {
     this.db.prepare(`INSERT OR IGNORE INTO instruments VALUES (?,?,?,?,?,?)`).run(i.id, i.market, i.symbol, i.yahooSymbol, i.currency, i.timeZone);
   }
 
-  lastAttempt(input: InstrumentInput): { attempted_at: string; success: number; error_code: string | null } | undefined {
-    return this.db.prepare("SELECT attempted_at,success,error_code FROM refreshes WHERE instrument_id=? ORDER BY id DESC LIMIT 1")
-      .get(instrument(input).id) as { attempted_at: string; success: number; error_code: string | null } | undefined;
+  lastAttempt(input: InstrumentInput): { attempted_at: string; success: number; error_code: string | null; last_date: string | null } | undefined {
+    return this.db.prepare(`SELECT attempted_at,success,error_code,(SELECT MAX(date) FROM bars b WHERE b.instrument_id=r.instrument_id) AS last_date
+      FROM refreshes r WHERE instrument_id=? ORDER BY id DESC LIMIT 1`)
+      .get(instrument(input).id) as { attempted_at: string; success: number; error_code: string | null; last_date: string | null } | undefined;
   }
 
   providerCoolingDown(now: Date): boolean {

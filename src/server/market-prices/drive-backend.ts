@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { PriceStore } from "./store.ts";
 import { PRICE_POLICY, PriceError, instrument, type InstrumentInput } from "./model.ts";
-import { collectIntoPriceStore, priceWatchlistFrom, scheduledCutoff, type RefreshOptions } from "./collector.ts";
+import { collectIntoPriceStore, priceWatchlistFrom, refreshDue, type RefreshOptions } from "./collector.ts";
 import { GoogleDriveArchives, packDriveArchive, unpackDriveArchive, DRIVE_DB_LIMIT, type ArchiveRepository } from "./drive-archive.ts";
 import { emptyCatalogue, packPriceCatalogue, unpackPriceCatalogue, type CatalogueEntry, type PriceCatalogue } from "./drive-catalogue.ts";
 import { fetchIncremental } from "./incremental.ts";
@@ -19,9 +19,7 @@ function batchSize() {
   return n;
 }
 function due(entry: CatalogueEntry | undefined, now: Date): boolean {
-  if (!entry) return true;
-  const at = Date.parse(entry.lastAttemptAt);
-  return entry.lastAttemptSuccess ? at < scheduledCutoff(now) : now.getTime() - at >= 60 * 60 * 1000;
+  return refreshDue(entry && { at: entry.lastAttemptAt, success: entry.lastAttemptSuccess, lastDate: entry.lastDate }, now);
 }
 export class DrivePriceCache {
   private catalogue: PriceCatalogue = emptyCatalogue();

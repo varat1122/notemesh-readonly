@@ -23,6 +23,19 @@ export function scheduledCutoff(now: Date): number {
   return scheduled.getTime();
 }
 
+// The provider can serve a blank row for the newest session and fill it hours later. A successful refresh that still
+// lacks the last weekday before the cutoff is therefore repeated every six hours; a holiday costs the same extra requests.
+export function refreshDue(last: { at: string; success: boolean; lastDate: string | null } | undefined, now: Date): boolean {
+  if (!last) return true;
+  const hours = (now.getTime() - Date.parse(last.at)) / (60 * 60 * 1000);
+  if (!last.success) return hours >= 1;
+  const cutoff = scheduledCutoff(now);
+  if (Date.parse(last.at) < cutoff) return true;
+  const session = new Date(cutoff);
+  do session.setUTCDate(session.getUTCDate() - 1); while ([0, 6].includes(session.getUTCDay()));
+  return hours >= 6 && (last.lastDate ?? "") < session.toISOString().slice(0, 10);
+}
+
 export interface RefreshOptions {
   filename?: string; watchlist?: InstrumentInput[]; now?: Date; force?: boolean;
   fetcher?: typeof fetchYahooDaily; pause?: (ms: number) => Promise<unknown>;
@@ -57,8 +70,7 @@ export async function collectIntoPriceStore(store: PriceStore, options: RefreshO
     if (store.providerCoolingDown(now)) return { status: "provider_cooldown", results };
     for (const [index, input] of list.entries()) {
       const last = store.lastAttempt(input);
-      const lastAt = last ? Date.parse(last.attempted_at) : 0;
-      const due = !last || (last.success ? lastAt < scheduledCutoff(now) : now.getTime() - lastAt >= 60 * 60 * 1000);
+      const due = refreshDue(last && { at: last.attempted_at, success: !!last.success, lastDate: last.last_date }, now);
       if (!options.force && !due) { results.push({ instrumentId: instrument(input).id, status: "not_due" }); continue; }
       if (index > 0) await (options.pause ?? delay)(3000);
       try {
