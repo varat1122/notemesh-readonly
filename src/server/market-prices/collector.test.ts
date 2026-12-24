@@ -2,7 +2,7 @@ import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { refreshPrices, scheduledCutoff, priceWatchlist } from "./collector";
+import { refreshPrices, refreshDue, scheduledCutoff, priceWatchlist } from "./collector";
 import { PriceStore, priceDbPath } from "./store";
 import { PILOT_INSTRUMENTS, PriceError, instrument, type InstrumentInput } from "./model";
 import { parseYahooChart } from "./yahoo";
@@ -24,6 +24,24 @@ it("refreshes the default watchlist once daily and permits the post-06:00 refres
   const sameDay = await refreshPrices({ now: TEST_NOW, fetcher, pause });
   expect(sameDay.results.every(r => r.status === "not_due")).toBe(true);
   expect(scheduledCutoff(TEST_NOW)).toBe(Date.parse("2026-10-16T06:00Z"));
+});
+it("retries every six hours while the newest session is still blank, then waits for the next day", async () => {
+  const watchlist = [{ market: "US" as const, symbol: "META" }];
+  const at = (time: string) => new Date(`2026-10-16T${time}Z`);
+  const blank = vi.fn(async (input: InstrumentInput) => {
+    const chart = chartFixture(input);
+    (chart.chart.result[0].indicators.quote[0].close as (number | null)[])[1] = null;
+    return parseYahooChart(chart, input, TEST_NOW);
+  });
+  await refreshPrices({ now: TEST_NOW, watchlist, fetcher: blank, pause });
+  expect((await refreshPrices({ now: at("12:29"), watchlist, fetcher, pause })).results[0].status).toBe("not_due");
+  expect((await refreshPrices({ now: at("12:30"), watchlist, fetcher, pause })).results[0]).toMatchObject({ status: "updated", inserted: 1 });
+  expect((await refreshPrices({ now: at("23:00"), watchlist, fetcher, pause })).results[0].status).toBe("not_due");
+});
+it("does not treat a weekend as a missing session", () => {
+  const last = { at: "2026-10-18T06:01:00Z", success: true, lastDate: "2026-10-16" };
+  expect(refreshDue(last, new Date("2026-10-18T20:00:00Z"))).toBe(false);
+  expect(refreshDue({ ...last, lastDate: "2026-10-15" }, new Date("2026-10-18T20:00:00Z"))).toBe(true);
 });
 it("covers FX, Thai DRs and shares by default, each once", () => {
   const ids = priceWatchlist().map(i => instrument(i).id);

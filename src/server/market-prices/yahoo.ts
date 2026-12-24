@@ -30,7 +30,9 @@ export function parseYahooChart(body: unknown, input: InstrumentInput, now = new
   const parsed = chartSchema.safeParse(body);
   if (!parsed.success || parsed.data.chart.error || !parsed.data.chart.result) throw new PriceError("invalid_provider_response");
   const result = parsed.data.chart.result[0];
-  if (result.meta.symbol.toUpperCase() !== target.yahooSymbol || result.meta.currency !== target.currency ||
+  // The provider answers USDJPY=X with either that name or its short alias JPY=X, varying between requests.
+  const names = [target.yahooSymbol, ...(target.market === "FX" && target.symbol.startsWith("USD") ? [target.yahooSymbol.slice(3)] : [])];
+  if (!names.includes(result.meta.symbol.toUpperCase()) || result.meta.currency !== target.currency ||
     result.meta.exchangeTimezoneName !== target.timeZone || !(target.market === "FX" ? ["CURRENCY"] : ["EQUITY", "ETF"]).includes(result.meta.instrumentType)) {
     throw new PriceError("provider_instrument_mismatch");
   }
