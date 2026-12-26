@@ -15,6 +15,7 @@ export const change = z.discriminatedUnion("kind", [
   z.object({kind:z.literal("frontmatter"), properties}).strict(),
   z.object({kind:z.literal("create"), content:text.min(1)}).strict(),
   z.object({kind:z.literal("rollback"), operationId}).strict(),
+  z.object({kind:z.literal("delete")}).strict(),
 ]);
 export const evidence = z.object({
   entity:z.string().min(1).max(120), event:z.string().min(1).max(200),

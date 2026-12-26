@@ -80,6 +80,33 @@ it("restores backup only when after hash still matches and never deletes newly c
  const r=engine.preview(input({change:{kind:"rollback",operationId:p.operationId}}),actor);apply(r);expect(fs.readFileSync(path.join(vault,"Fixture.md"),"utf8")).toBe(original);
  const q=engine.preview(input(),actor);apply(q);fs.appendFileSync(path.join(vault,"Fixture.md"),"Other writer\n");expect(()=>engine.preview(input({change:{kind:"rollback",operationId:q.operationId}}),actor)).toThrow(/conflict/);
 });
+it("deletes one previewed note with a backup, reports broken links, and restores it on rollback",()=>{
+ const note=path.join(vault,"Fixture.md"),d=dbModule.db();
+ d.prepare("INSERT OR REPLACE INTO links VALUES('Other.md','Fixture','Fixture.md')").run();
+ const p=engine.preview(input({change:{kind:"delete"}}),actor);
+ expect(fs.readFileSync(note,"utf8")).toBe(original);
+ expect(p.diff.removed.join("\n")).toContain("Existing statement.");expect(p.warnings).toEqual(["Link will break in: Other.md"]);
+ expect(apply(p).receipt).toMatchObject({write:"written",readback:"verified",reindex:"verified"});
+ expect(fs.existsSync(note)).toBe(false);expect(d.prepare("SELECT 1 FROM notes WHERE path='Fixture.md'").get()).toBeUndefined();
+ expect(fs.readFileSync(path.join(root,"safe-edit-backups",`${p.operationId}.md`),"utf8")).toBe(original);
+ expect(apply(p).status).toBe("written");
+ const undo=()=>engine.preview(input({change:{kind:"rollback",operationId:p.operationId}}),actor);
+ fs.writeFileSync(note,"Other writer");expect(undo).toThrow();fs.rmSync(note);
+ const late=undo();fs.writeFileSync(note,"");expect(()=>apply(late)).toThrow(/conflict/);fs.rmSync(note);
+ expect(apply(late).receipt).toMatchObject({readback:"verified",reindex:"verified"});expect(fs.readFileSync(note,"utf8")).toBe(original);
+ d.prepare("DELETE FROM links WHERE source_path='Other.md'").run();
+});
+it("refuses to delete changed, missing, thesis and archived notes, and keeps the note when unlink fails",()=>{
+ const del=(p:string)=>engine.preview(input({path:p,change:{kind:"delete"}}),actor);
+ for(const p of ["Missing.md","05_Thesis/NVDA - Current Thesis.md","07_Sources/raw.md","06_Portfolio/Trades.md"]) expect(()=>del(p)).toThrow();
+ const changed=del("Fixture.md");fs.appendFileSync(path.join(vault,"Fixture.md"),"Device update\n");expect(()=>apply(changed)).toThrow(/conflict/);
+ fs.writeFileSync(path.join(vault,"Endorsed.md"),"---\nuser_endorsed: true\n---\n# Endorsed\n");expect(()=>apply(del("Endorsed.md"))).toThrow(/approval/);
+ fs.writeFileSync(path.join(vault,"Empty.md"),"");const empty=del("Empty.md");
+ const unlink=vi.spyOn(fs,"unlinkSync").mockImplementation(()=>{throw Error("synthetic I/O failure");});
+ expect(()=>apply(empty)).toThrow(/I\/O/);unlink.mockRestore();
+ expect(fs.existsSync(path.join(vault,"Empty.md"))).toBe(true);expect(engine.status(empty.operationId,actor)).toMatchObject({status:"writing",receipt:{write:"pending"}});
+ for(const f of ["Endorsed.md","Empty.md"]) fs.rmSync(path.join(vault,f));
+});
 it("failed atomic rename preserves original and records interrupted stage with backup",()=>{
  const p=engine.preview(input(),actor),rename=vi.spyOn(fs,"renameSync").mockImplementation(()=>{throw Error("synthetic I/O failure");});
  expect(()=>apply(p)).toThrow(/I\/O/);rename.mockRestore();expect(fs.readFileSync(path.join(vault,"Fixture.md"),"utf8")).toBe(original);

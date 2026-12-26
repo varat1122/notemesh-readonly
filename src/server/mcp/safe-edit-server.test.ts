@@ -12,7 +12,7 @@ const root=fs.mkdtempSync(path.join(os.tmpdir(),"safe-edit-mcp-"));
 process.env.DATA_DIR=root;process.env.BASE_URL="https://safe-fixture.test";
 process.env.SAFE_EDIT_ENABLED="1";process.env.SAFE_EDIT_SINGLE_WRITER="1";
 const access:McpAccess={read:true,write:false,label:"oauth:edit-fixture",scopes:["vault:read","vault:edit"]};
-const toolsList=["repreview_pending_replace","preview_edit","apply_edit","append_section","update_frontmatter","create_note","prepare_canonical_writeback","apply_canonical_writeback","get_edit_status","rollback_edit","archive_original_source","inspect_original_source_archive","get_sync_delivery_evidence","store_user_attachment","inspect_user_attachment",
+const toolsList=["repreview_pending_replace","preview_edit","apply_edit","append_section","update_frontmatter","create_note","delete_note","prepare_canonical_writeback","apply_canonical_writeback","get_edit_status","rollback_edit","archive_original_source","inspect_original_source_archive","get_sync_delivery_evidence","store_user_attachment","inspect_user_attachment",
   "store_received_markdown","bind_received_markdown","inspect_received_markdown"];
 // Valid arguments must reach the OAuth handler instead of failing SDK validation.
 const representation="received-derived-markdown/v1";
@@ -29,7 +29,7 @@ async function connected(a:McpAccess) {
  const {createSafeEditMcpServer}=await import("./safe-edit-server");const server=createSafeEditMcpServer(a),client=new Client({name:"test",version:"1"});const [l,r]=InMemoryTransport.createLinkedPair();await server.connect(r);await client.connect(l);return {client,close:async()=>{await client.close();await server.close();}};
 }
 function unpack(result:any){const b=JSON.parse(result.content[0].text);return JSON.parse(b.result.split("\n").slice(1,-1).join("\n"));}
-it("discovers eighteen scoped tools with accurate write annotations",async()=>{
+it("discovers nineteen scoped tools with accurate write annotations",async()=>{
  const c=await connected(access);
  try {
    const {tools}=await c.client.listTools();
