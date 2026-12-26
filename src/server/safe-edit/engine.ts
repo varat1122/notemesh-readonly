@@ -8,7 +8,7 @@ import { env } from "../env";
 import { assertHeadroom } from "../vault/disk";
 import { resolveNotePath, toVaultRelative, openNoFollow, assertDescriptorInVault } from "../vault/paths";
 import { reindexPath } from "../vault/indexer";
-import { recordLocalModification } from "../vault/modified";
+import { forgetModification, recordLocalModification } from "../vault/modified";
 import { splitFrontmatter, extractStructure } from "../vault/markdown";
 import { audit } from "../audit";
 import { pendingReplaceSchema, previewSchema, applySchema, operationId as idSchema, type PreviewInput } from "./schema";
@@ -131,8 +131,17 @@ function frontmatter(before:string,props:Record<string,unknown>) {
   // YAML CST retains comments and unknown keys; only allowlisted properties enter.
   return `---\n${doc.toString()}---\n${m?before.slice(m[0].length):before}`;
 }
+// True when the target must not exist yet: a new note, or a deleted note coming back.
+function startsAbsent(p:PreviewInput,actor:string) {
+  if(p.change.kind==="create") return true;
+  return p.change.kind==="rollback"&&(JSON.parse(owned(p.change.operationId,actor).payload) as PreviewInput).change.kind==="delete";
+}
 function calculate(input:PreviewInput,before:string,actor:string):string {
   const c=input.change;
+  if(c.kind==="delete") {
+    if(input.path.startsWith("05_Thesis/")) throw Error("Thesis notes cannot be deleted");
+    return "";
+  }
   if(c.kind==="replace") return exactReplace(before,c.oldText,c.newText);
   if(c.kind==="frontmatter") {
     const current=document(before).data.verification;
@@ -222,11 +231,17 @@ function warnings(before:string,after:string) {
   if(warnings.length>100) throw Error("Too many link warnings; split or repair note");
   return [...new Set(warnings)];
 }
+// Links inside a deleted note go with it; what matters is who still points at it.
+function inboundLinks(rel:string) {
+  const rows=store().prepare("SELECT DISTINCT source_path FROM links WHERE resolved_path=? AND source_path<>? ORDER BY source_path").all(rel,rel) as {source_path:string}[];
+  const listed=rows.slice(0,20).map(x=>`Link will break in: ${x.source_path}`);
+  return rows.length>20?[...listed,`Links will break in ${rows.length-20} more notes`]:listed;
+}
 function publicPreview(r:RecordRow) {
   const input=JSON.parse(r.payload) as PreviewInput;
   return {operationId:r.id,path:input.path,reason:input.reason,status:r.status,
     beforeHash:r.before_hash,afterHash:r.after_hash,expiresAt:new Date(r.expires).toISOString(),
-    diff:diff(r.before_text,r.after_text),warnings:warnings(r.before_text,r.after_text),
+    diff:diff(r.before_text,r.after_text),warnings:input.change.kind==="delete"?inboundLinks(input.path):warnings(r.before_text,r.after_text),
     evidenceEventKey:input.evidence?eventKey(input.evidence):null,
     requiresAdminApproval:requiresApproval(r),approved:Boolean(r.approval),
     approvalUrl:`${env.baseUrl}/api/safe-edit-approval?id=${r.id}`};
@@ -253,6 +268,7 @@ function validateChange(p:PreviewInput,before:string|null,actor:string) {
   if(afterMetadata.verification==="verified_against_primary"&&beforeMetadata.verification!=="verified_against_primary") {
     if(p.evidence?.verification!=="verified_against_primary" || ["archived_ai","chatgpt_analysis"].includes(String(afterMetadata.source_type))) throw Error("Primary verification cannot be asserted by note content without a primary evidence review");
   }
+  if(p.change.kind==="delete") return after;
   warnings(before??"",after);
   // Body operations cannot silently introduce metadata or rewrite provenance.
   if(p.change.kind==="replace"||p.change.kind==="append") {
@@ -279,7 +295,7 @@ export function preview(input:unknown,actor:string,canonicalResumeRequired=false
   if(store().prepare("SELECT 1 FROM safe_edit_operations WHERE json_extract(payload,'$.path')=? AND status='writing' LIMIT 1").get(p.path)) throw Error("This path has an interrupted operation; administrator recovery required");
   const before=read(t.abs);
   if(isResearchPath(p.path)) assertResearchSelection([p,before]);
-  if(p.change.kind==="create"?before!==null:before===null) throw Error("Create never overwrites; other edits require an existing note");
+  if(startsAbsent(p,actor)?before!==null:before===null) throw Error("Create never overwrites; other edits require an existing note");
   const existing=store().prepare("SELECT * FROM safe_edit_operations WHERE id=?").get(p.operationId) as RecordRow|undefined;
   if(existing) {
     // An outstanding pre-upgrade preview can only be replaced by a fresh
@@ -419,13 +435,19 @@ function atomic(r:RecordRow,p:PreviewInput) {
   try {
     assertDescriptorInVault(fd);
     const anchored=`/proc/self/fd/${fd}`,dest=path.join(anchored,path.basename(abs));
-    if(sha256(read(abs)??"")!==r.before_hash||(p.change.kind==="create"&&fs.existsSync(dest))) throw Error("Version conflict before atomic write");
+    const absent=startsAbsent(p,r.actor);
+    if(sha256(read(abs)??"")!==r.before_hash||(absent&&fs.existsSync(dest))) throw Error("Version conflict before atomic write");
+    if(p.change.kind==="delete") {
+      const current=fs.statSync(dir),opened=fs.fstatSync(fd);
+      if(current.ino!==opened.ino||current.dev!==opened.dev) throw Error("Parent folder changed during edit");
+      fs.unlinkSync(dest);fs.fsyncSync(fd);return;
+    }
     temp=path.join(anchored,`.safe-edit-${r.id}-${crypto.randomBytes(8).toString("hex")}.tmp`);
     durable(temp,r.after_text);
     if(sha256(read(abs)??"")!==r.before_hash) throw Error("Version conflict before publish");
     const current=fs.statSync(dir),opened=fs.fstatSync(fd);
     if(current.ino!==opened.ino||current.dev!==opened.dev) throw Error("Parent folder changed during edit");
-    if(p.change.kind==="create") fs.linkSync(temp,dest);
+    if(absent) fs.linkSync(temp,dest);
     else fs.renameSync(temp,dest);
     fs.fsyncSync(fd);
   } finally {if(temp) fs.rmSync(temp,{force:true});fs.closeSync(fd);}
@@ -496,7 +518,7 @@ export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void
     if(locked.token_hash!==r.token_hash || locked.status!==r.status || locked.approval!==r.approval ||
        locked.expires!==r.expires || Date.now()>locked.expires) throw Error("Preview changed or expired before write");
     const {abs}=target(p.path),current=read(abs);
-    if((p.change.kind==="create"?current!==null:current===null)||sha256(current??"")!==r.before_hash) throw Error("Version conflict: re-preview; another writer changed this note");
+    if((startsAbsent(p,actor)?current!==null:current===null)||sha256(current??"")!==r.before_hash) throw Error("Version conflict: re-preview; another writer changed this note");
     revalidateBeforeWrite?.();
     checkEvidence(p,current??"");
     document(r.after_text);assertHeadroom(Buffer.byteLength(r.before_text)*2+Buffer.byteLength(r.after_text)+64_000);
@@ -507,14 +529,17 @@ export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void
       approval:r.approval,review:p.evidence??null};
     store().prepare("UPDATE safe_edit_operations SET status='writing',receipt=? WHERE id=?").run(JSON.stringify(receipt),r.id);
     log(r.id,actor,"write_started",{path:p.path,beforeHash:r.before_hash,afterHash:r.after_hash});
+    const landed=()=>{const now=read(abs);return p.change.kind==="delete"?now===null:now!==null&&sha256(now)===r.after_hash;};
     try {
       atomic(r,p);
       receipt.write="written";receipt.writtenAt=new Date().toISOString();
-      if(sha256(read(abs)??"")!==r.after_hash) throw Error("Readback hash mismatch; backup retained");
+      if(!landed()) throw Error("Readback hash mismatch; backup retained");
       receipt.readback="verified";
-      recordLocalModification(p.path);reindexPath(p.path);
+      if(p.change.kind==="delete") forgetModification(p.path);else recordLocalModification(p.path);
+      reindexPath(p.path);
       const indexed=store().prepare("SELECT mtime,size FROM notes WHERE path=?").get(p.path) as {mtime:number;size:number}|undefined;
-      receipt.reindex=indexed?.size===Buffer.byteLength(r.after_text)&&indexed.mtime===Math.round(fs.statSync(abs).mtimeMs)?"verified":"unverified";
+      if(p.change.kind==="delete") receipt.reindex=indexed?"unverified":"verified";
+      else receipt.reindex=indexed?.size===Buffer.byteLength(r.after_text)&&indexed.mtime===Math.round(fs.statSync(abs).mtimeMs)?"verified":"unverified";
       store().transaction(()=>{
         // Only a completed canonical apply can attest the producer. Never
         // include the attestation in an interrupted or preview receipt.
@@ -526,7 +551,7 @@ export function apply(input:unknown,actor:string,revalidateBeforeWrite?:()=>void
     } catch(e) {
       // A rename may have happened even when fsync/readback/index fails.
       // Persist truthful stages; never roll over a concurrent device edit.
-      if(sha256(read(abs)??"")===r.after_hash) {receipt.write="written";receipt.writtenAt??=new Date().toISOString();}
+      if(landed()) {receipt.write="written";receipt.writtenAt??=new Date().toISOString();}
       store().prepare("UPDATE safe_edit_operations SET receipt=? WHERE id=?").run(JSON.stringify(receipt),r.id);
       log(r.id,actor,"interrupted",{path:p.path,write:receipt.write});throw e;
     }

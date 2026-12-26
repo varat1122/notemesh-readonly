@@ -12,7 +12,7 @@ mobile end-to-end availability.
 |---|---|---|---|---|
 | `/api/mcp` | Existing research access, normally `vault:read` | Existing read-only access retained | No | No |
 | `/api/save-analysis` | `vault:read inbox:submit` | Refused | No; add-only intake | No |
-| `/api/safe-edit` | **`vault:read vault:edit`**, fresh consent | Refused | Guarded Markdown operations | No |
+| `/api/safe-edit` | **`vault:read vault:edit`**, fresh consent | Refused | Guarded Markdown operations | Delete one note, with backup; no move |
 | `/api/safe-edit-approval` | Signed-in administrator session + same-origin POST | Refused | Approves one hash; does not apply | No |
 
 The old research metadata still advertises its pre-existing read/intake scopes;
@@ -32,7 +32,8 @@ so local development and CI use the same authorization behavior as Docker.
 | `append_section` | Exact unique heading, date, content; prepares dated evidence/review/log append | Preview only |
 | `update_frontmatter` | Allowlisted properties; preserves other YAML keys and comments | Preview only |
 | `create_note` | New path in an existing folder; title/content/claim duplicate checks | Preview only |
-| `rollback_edit` | Original operation ID, same actor/path and unchanged after-hash | Preview only; never deletes created files |
+| `delete_note` | operationId, path, reason. Shows the full note and which notes link to it. Refuses `05_Thesis`, `06_Portfolio` and `07_Sources` | Preview only |
+| `rollback_edit` | Original operation ID, same actor/path and unchanged after-hash | Preview only; never deletes created files; restores a note removed by `delete_note` |
 | `apply_edit` | operationId, original previewToken, expectedHash | Applies exactly the stored after-content |
 | `repreview_pending_replace` | Same client, exact operationId, path, expectedBeforeHash and expectedAfterHash | Journal token rotation only, clears approval |
 | `get_edit_status` | operationId belonging to the OAuth client | None |
@@ -102,7 +103,8 @@ reindex verification → durable receipt → restart Sync.
   20 MB of before/after text. Archival must preserve evidence and receipts before
   removing old records; no automatic history deletion is included.
 - Generic Markdown edits cannot mutate `07_Sources` or `06_Portfolio`. A separate binary-only add-only tool stores content-addressed user attachments only under `07_Sources/ChatGPT/Attachments/` and never overwrites originals. `06_Portfolio` remains protected. Corrections must be saved as
-  separate review/evidence. No generic delete, move, whole-vault or bulk tool is
+  separate review/evidence. `delete_note` removes one previewed note per operation
+  and keeps its checksum backup. No move, whole-vault or bulk tool is
   exposed. The API performs one note operation at a time.
 - YAML is parsed as a bounded mapping with duplicate-key detection. Body edits
   cannot alter YAML. Frontmatter edits use a strict allowlist. Link additions and
@@ -157,7 +159,7 @@ After deployment and feature enablement, add a **new** custom MCP connection:
 
 Use a fresh registration/connection and approve its new consent screen. An old
 read/inbox refresh token must fail to escalate; never repair that by editing
-consent/token rows in SQLite. Discover exactly the seven tools above, then test
+consent/token rows in SQLite. Discover the tools above, then test
 from the intended ChatGPT **Chat** surface, not merely Work, Inspector or an API.
 If a surface or account does not expose the plugin, report that separately; server
 code cannot unlock product-side availability or workspace restrictions.
